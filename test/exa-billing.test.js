@@ -327,3 +327,148 @@ test("exa /contents: a text-only fetch reserves exactly one content type", async
   assert.equal(st.spend.exa, 0.001, "one page × one requested type (text)");
   assert.equal(st.spend.exaEstimated, 0.001, "no costDollars reported → the estimate is booked");
 });
+
+// ── 5. Agent create POST: retry safety (Exa documents no idempotency key) ──
+
+test("agent create: a network failure is an UNCERTAIN outcome — no auto-retry, budget held", async () => {
+  env = setup({ exa: { keys: ["e-1", "e-2"] }, tavily: {} }, () => {
+    throw new Error("socket hung up"); // the response was lost AFTER the POST went out
+  });
+  const { exaAgentCreate } = exaClient();
+  await assert.rejects(exaAgentCreate({ query: "q", effort: "low" }), /result unknown/i);
+  assert.equal(
+    env.calls.filter((c) => c.url === CREATE_URL).length,
+    1,
+    "the uncertain POST was NOT re-sent under the second key (no duplicate run)"
+  );
+  assert.equal(
+    Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa").length,
+    1,
+    "the budget stays reserved for the possible orphan run (not released)"
+  );
+  assert.equal(stateOf().spend.exa, 0, "nothing is booked until the run's fate is known");
+});
+
+test("agent create: a 5xx is an UNCERTAIN outcome — no auto-retry, budget held", async () => {
+  env = setup({ exa: { keys: ["e-1", "e-2"] }, tavily: {} }, (call) =>
+    call.auth === "e-1" ? fail(500, "server error") : ok({ id: "r-500", status: "queued" })
+  );
+  const { exaAgentCreate } = exaClient();
+  await assert.rejects(exaAgentCreate({ query: "q", effort: "low" }), /result unknown/i);
+  assert.equal(
+    env.calls.filter((c) => c.url === CREATE_URL).length,
+    1,
+    "a 5xx create is NOT blindly retried under the next key"
+  );
+  assert.equal(
+    Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa").length,
+    1,
+    "the reservation is held, not released"
+  );
+});
+
+test("agent create: a definite 401 rejection still rotates to the next key (safe retry)", async () => {
+  env = setup({ exa: { keys: ["e-1", "e-2"] }, tavily: {} }, (call) =>
+    call.auth === "e-1" ? fail(401, "bad key") : ok({ id: "r-401", status: "queued" })
+  );
+  const { exaAgentCreate } = exaClient();
+  const run = await exaAgentCreate({ query: "q", effort: "low" });
+  assert.equal(run.id, "r-401", "the second key created the run");
+  assert.equal(
+    env.calls.filter((c) => c.url === CREATE_URL).length,
+    2,
+    "a 401 was rejected before any work started: rotating was safe"
+  );
+  const res = Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa");
+  assert.equal(res.length, 1, "exactly one reservation, linked to the created run");
+  assert.equal(res[0].runId, "r-401");
+});
+
+test("agent create: a definite 429 rejection still rotates to the next key (safe retry)", async () => {
+  env = setup({ exa: { keys: ["e-1", "e-2"] }, tavily: {} }, (call) =>
+    call.auth === "e-1" ? fail(429, "rate limited") : ok({ id: "r-429", status: "queued" })
+  );
+  const { exaAgentCreate } = exaClient();
+  const run = await exaAgentCreate({ query: "q", effort: "low" });
+  assert.equal(run.id, "r-429");
+  assert.equal(
+    env.calls.filter((c) => c.url === CREATE_URL).length,
+    2,
+    "a 429 means the concurrency limit was hit BEFORE a run started: safe to rotate"
+  );
+});
+
+// ── 6. Settle-failure retry: a failed settle must not block the next poll ──
+
+test("agent: a failed settle is retried on the next observe, not blocked by the in-process dedupe", async () => {
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, (call) => {
+    if (call.url === CREATE_URL) return ok({ id: "r4", status: "queued" });
+    return ok({ id: "r4", status: "completed", costDollars: { total: 0.42 } });
+  });
+  const { exaAgentCreate, exaAgentGet } = exaClient();
+  const b = require(path.join(ROOT, "budget.js"));
+  await exaAgentCreate({ query: "q", effort: "low" }); // reserves + links run r4
+
+  // deterministic fault injection: the FIRST settleAgent throws (state lock busy)
+  const origSettle = b.settleAgent;
+  let settleCalls = 0;
+  b.settleAgent = (...args) => {
+    settleCalls++;
+    if (settleCalls === 1) throw new Error("state lock busy (injected)");
+    return origSettle(...args);
+  };
+  await exaAgentGet("r4"); // terminal → recordAgentCost → the settle THROWS
+  assert.equal(settleCalls, 1, "the failing settle was attempted");
+  assert.equal(stateOf().spend.exa, 0, "the failed settle booked nothing — and must not close the dedupe");
+
+  // the lock frees up: the next observe retries and succeeds
+  b.settleAgent = origSettle;
+  await exaAgentGet("r4");
+  assert.equal(stateOf().spend.exa, 0.42, "the retried settle booked the actual cost exactly once");
+
+  // further observes are pure dedupes
+  await exaAgentGet("r4");
+  assert.equal(stateOf().spend.exa, 0.42, "still booked exactly once");
+});
+
+test("agent: two concurrent in-process observes of a finished run book the cost once", async () => {
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, (call) => {
+    if (call.url === CREATE_URL) return ok({ id: "r-conc", status: "queued" });
+    return ok({ id: "r-conc", status: "completed", costDollars: { total: 0.42 } });
+  });
+  const { exaAgentCreate, exaAgentGet } = exaClient();
+  await exaAgentCreate({ query: "q", effort: "low" });
+  await Promise.all([exaAgentGet("r-conc"), exaAgentGet("r-conc")]); // concurrent terminal observes
+  assert.equal(stateOf().spend.exa, 0.42, "the shared ledger + in-flight guard book exactly once");
+});
+
+// ── 7. maxDurationSeconds is an ultra-only control (Exa docs) ───────
+
+test("agent: maxDurationSeconds is accepted only with the ultra effort", async () => {
+  const { exaAgentCreate } = exaClient();
+  // ultra + a valid duration: allowed
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, researchHandler());
+  await exaAgentCreate({ query: "q", effort: "ultra", budget: { maxDurationSeconds: 1800 } });
+  assert.equal(Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa").length, 1, "ultra keeps its duration");
+
+  // every non-ultra effort rejects the duration up front, with no HTTP
+  for (const effort of ["minimal", "low", "medium", "high", "xhigh", "auto"]) {
+    env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, researchHandler());
+    await assert.rejects(
+      exaAgentCreate({ query: "q", effort, budget: { maxDurationSeconds: 300 } }),
+      /ultra/,
+      `${effort}: the duration is rejected with a clear ultra-only error`
+    );
+    assert.equal(env.calls.length, 0, `${effort}: no HTTP request was sent`);
+  }
+
+  // ultra with an out-of-range or non-integer duration: rejected
+  for (const d of [299, 10801, 300.5, "300"]) {
+    env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, researchHandler());
+    await assert.rejects(
+      exaAgentCreate({ query: "q", effort: "ultra", budget: { maxDurationSeconds: d } }),
+      /maxDurationSeconds/
+    );
+    assert.equal(env.calls.length, 0);
+  }
+});

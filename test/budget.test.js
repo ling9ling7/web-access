@@ -167,3 +167,112 @@ test("budget: duplicate settle/release never double-count (module-level sanity)"
   // legacy numeric settle with no actual: releases a same-size pending reservation, books nothing
   assert.equal(b.settle("exa", 0.3, undefined), true, "legacy settle is accepted even with no matching reservation");
 });
+
+// ── F. Agent ledger boundary: cross-day carry, cross-day reconcile, cap ──
+
+/** Read + rewrite the env's state file (simulates time passing / rollover). */
+function withState(env, mutate) {
+  const f = path.join(path.dirname(env.cfgFile), "web-access-state.json");
+  const st = JSON.parse(fs.readFileSync(f, "utf-8"));
+  mutate(st);
+  fs.writeFileSync(f, JSON.stringify(st));
+  return st;
+}
+
+test("agent: a pending reservation that crosses a UTC day is carried, not dropped", async () => {
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 10 }, tavily: {} }, (call) => ok({}));
+  const b = budget();
+  const resId = b.reserve("exa", 1, { ttlMs: 3600e3 });
+  assert.ok(b.attachRun("exa", resId, "run-xday"));
+  // simulate that it was created yesterday: rewind its date stamp
+  withState(env, (st) => {
+    st.reservations[resId].date = new Date(Date.now() - 86400e3).toISOString().slice(0, 10);
+  });
+  // the next locked write runs the reaper: it must CARRY the agent reservation
+  // (re-stamp the date), not drop it with the day's spend
+  assert.ok(b.agentReservationFor("exa", "run-xday"), "the run link survives the day boundary");
+  assert.ok(b.settleAgent("exa", resId, 0.42, { estimated: true }), "the actual cost settles across the day");
+  const st = stateOf(env);
+  assert.equal(st.spend.exa, 0.42, "the cost landed in TODAY's spend, not lost at rollover");
+  assert.equal(b.settleAgent("exa", resId, 0.42, { estimated: true }), false, "a duplicate cross-day settle is a no-op");
+  assert.equal(stateOf(env).spend.exa, 0.42, "still booked exactly once");
+});
+
+test("agent: settling a previous-day reaped-estimate books the full actual, never a negative delta", async () => {
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 10 }, tavily: {} }, (call) => ok({}));
+  const b = budget();
+  b.reserve("exa", 0.01); // materialize the state file (its pending est is not spend)
+  // seed a reaped-estimated ledger entry from YESTERDAY
+  withState(env, (st) => {
+    st.agentLedger = st.agentLedger || {};
+    st.agentLedger["res-xd"] = {
+      runId: "run-xd",
+      provider: "exa",
+      estBooked: 1,
+      at: Date.now() - 86400e3,
+      date: new Date(Date.now() - 86400e3).toISOString().slice(0, 10),
+      status: "reaped-estimated",
+    };
+  });
+  // today's spend is clean (0): a same-day delta would corrupt it to 0.42-1 = -0.58
+  assert.ok(b.settleAgent("exa", "res-xd", 0.42, { estimated: true }));
+  const st = stateOf(env);
+  assert.equal(st.spend.exa, 0.42, "the full actual is booked into the new day (no cross-day negative delta)");
+  assert.equal(st.agentLedger["res-xd"].status, "reconciled");
+  assert.equal(b.settleAgent("exa", "res-xd", 0.42, { estimated: true }), false, "duplicate cross-day settle is a no-op");
+  assert.equal(stateOf(env).spend.exa, 0.42);
+});
+
+test("agentLedger: the 500-entry cap trims final records only, never a reconcilable one", async () => {
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 10 }, tavily: {} }, (call) => ok({}));
+  const b = budget();
+  const resId = b.reserve("exa", 0.1); // materialize the state file
+  const today = new Date().toISOString().slice(0, 10);
+  const now = Date.now();
+  withState(env, (st) => {
+    st.agentLedger = {};
+    // 505 final ("settled") + 5 non-final ("reaped-estimated") = 510 entries
+    for (let i = 0; i < 505; i++) {
+      st.agentLedger[`final-${i}`] = {
+        runId: `rf-${i}`,
+        provider: "exa",
+        estBooked: 0.1,
+        at: now - (505 - i) * 1000,
+        date: today,
+        status: "settled",
+      };
+    }
+    for (let i = 0; i < 5; i++) {
+      st.agentLedger[`open-${i}`] = {
+        runId: `ro-${i}`,
+        provider: "exa",
+        estBooked: 1,
+        at: now - 1000000 - i * 1000, // older than every final entry
+        date: today,
+        status: "reaped-estimated",
+      };
+    }
+  });
+  // settling that fresh reservation writes a new "settled" entry → the cap trim runs
+  assert.ok(b.settleAgent("exa", resId, 0.1, { estimated: true }));
+  const st = stateOf(env);
+  for (let i = 0; i < 5; i++) {
+    assert.equal(st.agentLedger[`open-${i}`]?.status, "reaped-estimated", `open-${i} survived the cap`);
+  }
+  const finals = Object.values(st.agentLedger).filter((e) =>
+    ["settled", "settled-estimated", "reconciled", "confirmed-estimated"].includes(e.status)
+  );
+  assert.ok(finals.length <= 500, `final entries are bounded by the cap (got ${finals.length})`);
+  assert.equal(Object.keys(st.agentLedger).length, finals.length + 5, "only final entries were trimmed");
+});
+
+test("agent: when the association is fully pruned, the fallback books under a per-run key (cross-process dedupe)", async () => {
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 10 }, tavily: {} }, (call) => ok({}));
+  const b = budget();
+  // no reservation, no ledger entry for this run: the deterministic fallback
+  assert.ok(b.recordAgentActual("exa", "run-orphan", 0.3, { estimated: true }), "first process books it");
+  assert.equal(b.recordAgentActual("exa", "run-orphan", 0.3, { estimated: true }), false, "a second process dedupes");
+  const st = stateOf(env);
+  assert.equal(st.spend.exa, 0.3, "booked exactly once despite two processes");
+  assert.equal(st.agentLedger["run:run-orphan"]?.status, "settled", "the fallback leaves a dedupe marker");
+});

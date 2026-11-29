@@ -91,8 +91,13 @@ function exaSettings() {
  * order, then (optionally) a keyless attempt (key = null). Key/quota errors
  * bench the key; 5xx and network errors try the next attempt; anything else
  * fails fast. All attempts share one deadline.
+ *
+ * stopOnUncertain: stop the rotation at the first uncertain failure (a
+ * request whose outcome can't be known — the server may have processed it).
+ * For state-changing POSTs like agent create, re-sending under the next key
+ * would create a duplicate remote task; the caller handles that case.
  */
-async function withRotation(fn, { allowKeyless }) {
+async function withRotation(fn, { allowKeyless, stopOnUncertain } = {}) {
   const { keylessFallback, deadlineMs } = exaSettings();
   const configured = hasKeys();
   const keys = keysInRotationOrder();
@@ -126,6 +131,9 @@ async function withRotation(fn, { allowKeyless }) {
     } catch (err) {
       if (!(err instanceof RetryableError)) throw err;
       lastError = err;
+      // an uncertain POST outcome (server may have already acted) must not
+      // be re-sent under another key — that silently duplicates remote work
+      if (stopOnUncertain && err.uncertain) break;
       if (i < attempts.length - 1) console.error(`[exa] ${err.message} — trying next...`);
     }
   }
@@ -152,10 +160,16 @@ async function httpError(response, key) {
   } catch {}
   const msg = `Exa error ${response.status}: ${String(detail).slice(0, 500)}`;
   if (key && shouldRotate(response.status)) {
+    // definite rejection: the request was refused BEFORE any work started
+    // (auth/rate/credit), so rotating to another key is safe
     markFailure("exa", key, response.status, { retryAfter: response.headers?.get?.("retry-after") });
     return new RetryableError(msg);
   }
-  if (response.status >= 500) return new RetryableError(msg);
+  if (response.status >= 500) {
+    const e = new RetryableError(msg);
+    e.uncertain = true; // the server may have processed the request already
+    return e;
+  }
   return new Error(msg);
 }
 
@@ -198,7 +212,12 @@ async function restPost(endpoint, body, key, timeoutMs, est, opts = {}) {
     });
   } catch (err) {
     finishFail();
-    throw new RetryableError(`Exa network error: ${err.message}`);
+    const e = new RetryableError(`Exa network error: ${err.message}`);
+    // the failure happened after the request was on the wire: the server may
+    // already have processed it (e.g. created the agent run) — the outcome
+    // is uncertain, and a state-changing POST must not be blindly re-sent
+    e.uncertain = true;
+    throw e;
   }
   if (!response.ok) {
     const e = await httpError(response, key);
@@ -367,6 +386,9 @@ const AGENT_TERMINAL = new Set(["completed", "failed", "cancelled"]);
 // any number of times is booked exactly once (process-local guard; the
 // shared ledger dedupes across processes).
 const _agentRecorded = new Set();
+// Run ids a sibling call in THIS process is persisting right now: concurrent
+// polls of the same run must not both update the session spend counter.
+const _agentInFlight = new Set();
 
 // Exa agent pricing (exa.ai docs, fetched 2026-11-29): fixed efforts are a
 // flat per-request price; auto/ultra are metered with per-run caps.
@@ -386,8 +408,12 @@ const AGENT_RES_TTL_MS =
     : 60 * 60 * 1000;
 const AGENT_RES_GRACE_MS = 5 * 60 * 1000; // settle window after an explicit duration cap
 
-/** Budget params are rejected up front; they are never silently patched over. */
-function validateAgentBudget(runBudget) {
+/**
+ * Budget params are rejected up front; they are never silently patched over.
+ * maxDurationSeconds is an ultra-only control (Exa docs: "works only with
+ * effort: ultra") — the runtime enforces that, not just the schema.
+ */
+function validateAgentBudget(runBudget, effort) {
   if (runBudget == null) return;
   if (typeof runBudget !== "object" || Array.isArray(runBudget))
     throw new Error("budget must be an object (maxCostDollars / maxDurationSeconds)");
@@ -404,6 +430,11 @@ function validateAgentBudget(runBudget) {
   }
   const d = runBudget.maxDurationSeconds;
   if (d != null) {
+    if (effort !== "ultra")
+      throw new Error(
+        `budget.maxDurationSeconds only applies to the ultra effort (got effort=${effort || "low"}); ` +
+          `drop it or use effort "ultra"`
+      );
     if (typeof d !== "number" || !Number.isInteger(d) || d < AGENT_DURATION_MIN_S || d > AGENT_DURATION_MAX_S)
       throw new Error(
         `budget.maxDurationSeconds accepts an integer ${AGENT_DURATION_MIN_S}–${AGENT_DURATION_MAX_S} (ultra only); got ${JSON.stringify(d)}`
@@ -450,30 +481,52 @@ async function restGet(endpoint, key, timeoutMs) {
 function recordAgentCost(run) {
   const id = run?.id || run?.runId || run?.requestId;
   if (id && _agentRecorded.has(id)) return; // a terminal run is booked once, however often polled
-  if (id) _agentRecorded.add(id);
+  if (id && _agentInFlight.has(id)) return; // a sibling call is persisting it right now
+  if (id) _agentInFlight.add(id);
   const cost = Number(run?.costDollars?.total ?? run?.costDollars);
   const hasCost = Number.isFinite(cost) && cost >= 0;
   const local = id ? _agentReserved.get(id) : undefined;
   if (local) _agentReserved.delete(id);
   // this process's link, else the shared one (another process / after restart)
   const link = local || (id ? budget.agentReservationFor("exa", id) : null);
-  if (hasCost) {
-    _spend.total = Math.round((_spend.total + cost) * 1e6) / 1e6;
-    _spend.requests += 1;
+  // Persist FIRST, mark second: if the state write fails (lock contention,
+  // disk error) the run must stay retryable on the next status check, and
+  // the in-process dedupe must not close over an unbooked cost.
+  let persisted = false;
+  let applied = false;
+  try {
+    if (link?.resId) {
+      // settles the pending reservation, or reconciles one the reaper already
+      // booked at its estimate — one final amount either way, never both
+      applied = budget.settleAgent("exa", link.resId, hasCost ? cost : undefined, { estimated: hasCost });
+      persisted = true; // applied OR deduped: the cost is accounted for
+    } else if (hasCost) {
+      // association fully gone (state wiped / pruned past retention): book
+      // under the deterministic per-run key so a sibling process dedupes
+      applied = budget.recordAgentActual("exa", id, cost, { estimated: true });
+      persisted = true;
+    } else {
+      persisted = true; // nothing to book: no cost reported, no reservation
+    }
+  } catch (err) {
+    if (id) console.error(`[exa] could not persist the agent cost for run ${id}; the next status check will retry:`, err.message);
+    if (id) _agentInFlight.delete(id);
+    return; // keep the retry open; the run's result still reaches the caller
   }
-  if (link?.resId) {
-    // settles the pending reservation, or reconciles one the reaper already
-    // booked at its estimate — one final amount either way, never both
-    budget.settleAgent("exa", link.resId, hasCost ? cost : undefined, { estimated: hasCost });
-  } else if (hasCost) {
-    budget.record("exa", cost, { estimated: true }); // no reservation known (state off / pruned): book it once
+  if (persisted) {
+    if (hasCost && applied) {
+      // only the call that actually applied books the session display; a
+      // deduped sibling already saw the cost counted by its applier
+      _spend.total = Math.round((_spend.total + cost) * 1e6) / 1e6;
+      _spend.requests += 1;
+    }
+    if (id) _agentRecorded.add(id); // marked only after the cost is accounted for
   }
-  // no cost and no link: a pending reservation is reaped on its own schedule
-  // and stays reconcilable; nothing to book now
+  if (id) _agentInFlight.delete(id);
 }
 
 async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchema, budget: runBudget, dataSources, previousRunId }) {
-  validateAgentBudget(runBudget); // parameter errors are rejected, not patched over
+  validateAgentBudget(runBudget, effort); // parameter errors are rejected, not patched over
   const effective = effectiveAgentBudget(effort, runBudget);
   const durS = Number(runBudget?.maxDurationSeconds);
   // An explicit duration caps the run: reserve it plus a settle grace window.
@@ -495,13 +548,27 @@ async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchem
   try {
     // ONE reservation for the whole logical request: the caller's owns the
     // create call AND the run's lifetime — no second reservation inside
-    // restPost, and nothing settles until the run is terminal
+    // restPost, and nothing settles until the run is terminal.
+    // stopOnUncertain: Exa documents no idempotency key for /agent/runs, so
+    // a create whose outcome is unknown (5xx / lost response) is never
+    // re-sent under the next key — that would create a duplicate run.
     run = await withRotation(
       async (key, t) => restPost("/agent/runs", body, key, t, undefined, { reservation: resId, settleOnOk: false }),
-      { allowKeyless: false }
+      { allowKeyless: false, stopOnUncertain: true }
     );
   } catch (err) {
-    budget.release("exa", resId); // the run never started — release without booking
+    if (err?.uncertain) {
+      // A run MAY have been created upstream. Keep the reservation so the
+      // budget stays held for the possible orphan run (the reaper books it
+      // provisionally when it lapses); tell the caller to check before
+      // re-sending, since no query can recover an unknown run id.
+      throw new Error(
+        `Exa create result unknown (${err.message}). The run may have been created but its id was lost; ` +
+          `its $${effective} budget stays reserved to cover a possible orphan run. ` +
+          `Check the Exa dashboard before re-sending this research — no automatic retry was made.`
+      );
+    }
+    budget.release("exa", resId); // a definite rejection: nothing was created — release without booking
     throw err;
   }
   const id = run?.id || run?.runId || run?.requestId;

@@ -29,7 +29,18 @@ const _memRes = { exa: new Map(), tavily: new Map() }; // memory-only mode (stat
 const PER_CALL_CAP = { exa: 5, tavily: 100 }; // hard per-call cap for expensive one-shot calls
 const DEFAULT_RES_TTL_MS = 10 * 60 * 1000; // a plain call's reservation lapses after this
 const SETTLED_CAP = 200; // keep the dedupe list bounded
-const AGENT_LEDGER_CAP = 500; // bound the agent-run reconciliation records
+const AGENT_LEDGER_CAP = 500; // bound the agent-run reconciliation records (final entries only)
+// Final ledger statuses: the run's cost is accounted, nothing may change them.
+const AGENT_LEDGER_FINAL = new Set([
+  "settled",
+  "settled-estimated",
+  "reconciled",
+  "confirmed-estimated",
+]);
+// Non-final entries (reaped-estimated / carried-over) stay reconcilable for
+// this long after they were written; then they are dropped and a late actual
+// cost falls back to a plain record (documented residual, bounded window).
+const AGENT_LEDGER_RETAIN_MS = 3 * 24 * 60 * 60 * 1000;
 
 // Instance identity for this process: the pid ALONE is not proof of
 // ownership — the OS reuses pids. Each reservation records pid + start-time
@@ -167,6 +178,15 @@ function pendingFor(data, provider) {
   for (const r of Object.values(data?.reservations || {})) {
     if (r && r.provider === provider) sum += Number(r.est) || 0;
   }
+  // Cross-day reaped agent runs: their estimate rolled over with the old day's
+  // spend, but the run is still in flight — keep it in the gate until the
+  // actual cost reconciles. Same-day reaped entries are already in `spent`,
+  // so only non-today ones count here.
+  for (const e of Object.values(data?.agentLedger || {})) {
+    if (e && e.provider === provider && e.status === "reaped-estimated" && e.date !== today()) {
+      sum += Number(e.estBooked) || 0;
+    }
+  }
   return round6(sum);
 }
 
@@ -175,9 +195,23 @@ function reapReservations(data, now) {
   const s = normalizeSpendBase(data);
   for (const id of Object.keys(data.reservations || {})) {
     const r = data.reservations[id];
-    if (!r || r.date !== today()) {
+    if (!r) {
       delete data.reservations[id];
       continue;
+    }
+    if (r.date !== today()) {
+      if (r.runId) {
+        // An agent run can legitimately span a UTC day boundary. Carry its
+        // association forward instead of dropping it: re-stamp the date so
+        // the record is no longer a stale orphan, but keep the ORIGINAL ttl —
+        // the run's lifetime is still bounded by it, so nothing grows
+        // unbounded. The spend counters rolled over above; only the pending
+        // association survives.
+        r.date = today();
+      } else {
+        delete data.reservations[id]; // plain REST orphans cannot outlive their day
+        continue;
+      }
     }
     const ttl = Number(r.ttl);
     const limit = Number.isFinite(ttl) && ttl > 0 ? ttl : (Number(r.at) || now) + DEFAULT_RES_TTL_MS;
@@ -202,25 +236,49 @@ function reapReservations(data, now) {
     }
     delete data.reservations[id];
   }
-  if (data.agentLedger) {
-    for (const k of Object.keys(data.agentLedger)) {
-      if (data.agentLedger[k].date !== today()) delete data.agentLedger[k]; // final entries roll over with spend
-    }
-  }
+  pruneAgentLedger(data, now);
   return s;
 }
 
-/** Add/merge one agent-run ledger entry; only reaped entries are ever overwritten later (by settleAgent). */
+/**
+ * Ledger pruning, separate from the daily spend rollover:
+ *  - final entries roll over with the day (nothing left to reconcile);
+ *  - non-final entries (reaped-estimated / carried-over) are kept for
+ *    AGENT_LEDGER_RETAIN_MS so a late actual cost can still reconcile, then
+ *    dropped — a late cost after that window falls back to a plain record
+ *    (documented residual).
+ */
+function pruneAgentLedger(data, now) {
+  if (!data.agentLedger) return;
+  for (const k of Object.keys(data.agentLedger)) {
+    const e = data.agentLedger[k];
+    if (AGENT_LEDGER_FINAL.has(e.status)) {
+      if (e.date !== today()) delete data.agentLedger[k];
+    } else if (now - (Number(e.at) || 0) > AGENT_LEDGER_RETAIN_MS) {
+      delete data.agentLedger[k];
+    }
+  }
+}
+
+/**
+ * Add/merge one agent-run ledger entry. Only reaped/carried entries are ever
+ * overwritten later (by settleAgent). Capacity trimming trims FINAL entries
+ * only — an entry that can still reconcile (reaped-estimated /
+ * carried-over) must never be dropped for exceeding the cap, or its late
+ * actual cost would lose its idempotency anchor. Non-final entries are
+ * bounded by the number of in-flight agent runs (each holds its estimate in
+ * the daily gate), so they cannot grow unbounded on their own.
+ */
 function putAgentLedger(data, resId, runId, provider, estBooked, status, extra = {}) {
   data.agentLedger = data.agentLedger || {};
   data.agentLedger[resId] = { runId, provider, estBooked, at: Date.now(), date: today(), status, ...extra };
   const ids = Object.keys(data.agentLedger);
-  if (ids.length > AGENT_LEDGER_CAP) {
-    ids
-      .map((id) => [id, Number(data.agentLedger[id].at) || 0])
-      .sort((a, b) => a[1] - b[1])
-      .slice(0, ids.length - AGENT_LEDGER_CAP)
-      .forEach(([id]) => delete data.agentLedger[id]);
+  const finalIds = ids.filter((id) => AGENT_LEDGER_FINAL.has(data.agentLedger[id].status));
+  if (finalIds.length > AGENT_LEDGER_CAP) {
+    finalIds
+      .sort((a, b) => (Number(data.agentLedger[a].at) || 0) - (Number(data.agentLedger[b].at) || 0))
+      .slice(0, finalIds.length - AGENT_LEDGER_CAP)
+      .forEach((id) => delete data.agentLedger[id]);
   }
 }
 
@@ -459,11 +517,17 @@ function agentReservationFor(provider, runId) {
 /**
  * Settle an agent reservation, or reconcile one the reaper already booked at
  * its estimate. Exactly one final amount per reservation:
- *  - pending + actual        → book the actual
+ *  - pending + actual        → book the actual into today's spend
+ *                              (a reservation carried across a UTC day still
+ *                              settles here; attribution is the settle day)
  *  - pending + no actual     → book the estimate (marked as such)
- *  - reaped-estimated + actual → delta-reconcile: correct the estimate, never add again
+ *  - reaped-estimated + actual, same day → delta-reconcile: correct the
+ *                              estimate, never add again
+ *  - reaped-estimated + actual, cross day → the estimate rolled over with the
+ *                              old day: book the full actual into today
  *  - reaped-estimated + no actual → confirm the estimate as final
  *  - any final ledger status → no-op (duplicate notices settle once)
+ * Returns true when this call changed the ledger, false when it was a no-op.
  */
 function settleAgent(provider, resId, actual, opts = {}) {
   if (typeof resId !== "string") return false;
@@ -503,11 +567,19 @@ function settleAgent(provider, resId, actual, opts = {}) {
         const entry = (data.agentLedger || {})[resId];
         if (entry && entry.provider === provider && entry.status === "reaped-estimated" && real !== null) {
           // reconciliation: the reaper booked estBooked provisionally; replace it
-          // with the actual (a correction, which may be negative)
+          // with the actual. Same day → a (possibly negative) correction. The
+          // estimate was booked into a PREVIOUS day (rolled over, now gone) →
+          // book the full actual into today; a cross-day negative delta would
+          // corrupt the new day's ledger.
           const s = data.spend;
-          const delta = round6(real - (Number(entry.estBooked) || 0));
-          s[provider] = round6((s[provider] || 0) + delta);
-          s[`${provider}Estimated`] = round6((s[`${provider}Estimated`] || 0) + delta);
+          if (entry.date === today()) {
+            const delta = round6(real - (Number(entry.estBooked) || 0));
+            s[provider] = round6((s[provider] || 0) + delta);
+            s[`${provider}Estimated`] = round6((s[`${provider}Estimated`] || 0) + delta);
+          } else {
+            s[provider] = round6((s[provider] || 0) + real);
+            if (opts.estimated) s[`${provider}Estimated`] = round6((s[`${provider}Estimated`] || 0) + real);
+          }
           entry.status = "reconciled";
           entry.actual = real;
           applied = true;
@@ -517,6 +589,37 @@ function settleAgent(provider, resId, actual, opts = {}) {
         }
         // final status or unknown id: already accounted — never a double count
       }
+    })
+  );
+  return applied;
+}
+
+/**
+ * Fallback booking for a run whose reservation/ledger association no longer
+ * exists (state wiped, or entries pruned past the retention window): book
+ * the actual once, under the deterministic `run:<id>` ledger key so a second
+ * process settling the same run dedupes instead of double-counting.
+ */
+function recordAgentActual(provider, runId, actual, opts = {}) {
+  const n = numOrNull(actual);
+  if (n === null || typeof runId !== "string" || !runId) return false;
+  if (!stateFile()) {
+    record(provider, n, opts);
+    return true;
+  }
+  const key = `run:${runId}`;
+  let applied = false;
+  withBudgetLock(() =>
+    updateStateFile((data) => {
+      normalizeSpend(data);
+      const entry = (data.agentLedger || {})[key];
+      if (entry && AGENT_LEDGER_FINAL.has(entry.status)) return; // already booked — dedupe
+      const s = data.spend;
+      s[provider] = round6((s[provider] || 0) + n);
+      s[`${provider}Requests`] = (s[`${provider}Requests`] || 0) + 1;
+      if (opts.estimated) s[`${provider}Estimated`] = round6((s[`${provider}Estimated`] || 0) + n);
+      putAgentLedger(data, key, runId, provider, 0, "settled", { actual: n });
+      applied = true;
     })
   );
   return applied;
@@ -557,6 +660,7 @@ function describe(provider) {
 
 module.exports = {
   record,
+  recordAgentActual,
   assertBudget,
   reserve,
   settle,

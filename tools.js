@@ -172,7 +172,7 @@ const TOOLS = [
               type: "integer",
               minimum: 300,
               maximum: 10800,
-              description: "Soft wall-clock ceiling for the run (5 min–3 h); applies to the ultra effort.",
+              description: "Soft wall-clock ceiling for the run (5 min–3 h). Ultra effort only — rejected for other efforts.",
             },
           },
         },
