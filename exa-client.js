@@ -67,7 +67,7 @@ async function withRotation(fn, { allowKeyless }) {
     throw new Error(
       configured
         ? "All Exa keys are cooling down (rate-limited or out of credits) and keyless fallback is unavailable."
-        : "This Exa feature requires an API key (add one with /plugin configure web-access@mahdyarief or EXA_API_KEYS)."
+        : "This Exa feature requires an API key (add one with /plugin configure web-access@ling9ling7 or EXA_API_KEYS)."
     );
   }
 

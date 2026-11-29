@@ -44,7 +44,7 @@ async function callTavily(endpoint, payload, { deadlineMs } = {}) {
   const keyless = !hasKeys() && keylessEnabled() && KEYLESS_ENDPOINTS.has(endpoint);
   if (!hasKeys() && !keyless) {
     throw new Error(
-      "No Tavily API keys configured. Run /plugin configure web-access@mahdyarief " +
+      "No Tavily API keys configured. Run /plugin configure web-access@ling9ling7 " +
         '(or add {"tavily": {"keys": ["tvly-..."]}} to ~/.openclaude/web-access.json, or set TAVILY_API_KEYS).'
     );
   }

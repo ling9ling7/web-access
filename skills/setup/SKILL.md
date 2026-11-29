@@ -29,7 +29,7 @@ Summarize it in one or two lines.
 Tell the user to run this command themselves:
 
 ```
-/plugin configure web-access@mahdyarief
+/plugin configure web-access@ling9ling7
 ```
 
 It opens a dialog with these options:

@@ -31,16 +31,17 @@
     "web-access.example.json",
     "README.md",
     "README.id.md",
+    "README.zh-CN.md",
     "LICENSE",
     "CHANGELOG.md"
   ],
-  "author": "mahdyarief",
+  "author": "ling9ling7",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mahdyarief/web-access.git"
+    "url": "git+https://github.com/ling9ling7/web-access.git"
   },
-  "homepage": "https://github.com/mahdyarief/web-access#readme",
+  "homepage": "https://github.com/ling9ling7/web-access#readme",
   "bugs": {
-    "url": "https://github.com/mahdyarief/web-access/issues"
+    "url": "https://github.com/ling9ling7/web-access/issues"
   }
 }

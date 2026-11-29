@@ -1,10 +1,10 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
-  "name": "mahdyarief",
-  "description": "Claude Code plugins by mahdyarief",
+  "name": "ling9ling7",
+  "description": "Claude Code plugins by ling9ling7",
   "owner": {
-    "name": "mahdyarief",
-    "url": "https://github.com/mahdyarief"
+    "name": "ling9ling7",
+    "url": "https://github.com/ling9ling7"
   },
   "plugins": [
     {
@@ -12,7 +12,7 @@
       "description": "Web search (Exa + Tavily with API key rotation), URL content extraction and GitHub search via a local zero-dependency MCP server. Exa works without any key.",
       "source": "./",
       "category": "productivity",
-      "homepage": "https://github.com/mahdyarief/web-access",
+      "homepage": "https://github.com/ling9ling7/web-access",
       "keywords": ["web", "search", "exa", "tavily", "mcp"]
     }
   ]

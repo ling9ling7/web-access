@@ -2,7 +2,7 @@
 
 <img src=".claude-plugin/icon.png" alt="" width="96" align="right">
 
-[Bahasa Indonesia](README.id.md) · [Changelog](CHANGELOG.md) · MIT licensed · [![test](https://github.com/mahdyarief/web-access/actions/workflows/test.yml/badge.svg)](https://github.com/mahdyarief/web-access/actions/workflows/test.yml)
+[Bahasa Indonesia](README.id.md) · [中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · MIT licensed · [![test](https://github.com/ling9ling7/web-access/actions/workflows/test.yml/badge.svg)](https://github.com/ling9ling7/web-access/actions/workflows/test.yml)
 
 A zero-dependency local [MCP](https://modelcontextprotocol.io) server, packaged as a Claude Code plugin, that gives AI coding agents web access through **[Exa](https://exa.ai) and [Tavily](https://tavily.com)**:
 
@@ -54,14 +54,14 @@ Works on Windows, macOS and Linux. CI covers Node 18, 20 and 22 on Linux and Win
 ### Claude Code plugin (recommended)
 
 ```
-/plugin marketplace add mahdyarief/web-access
-/plugin install web-access@mahdyarief
+/plugin marketplace add ling9ling7/web-access
+/plugin install web-access@ling9ling7
 ```
 
 On Claude Code 2.1.275 or later, a single command does both:
 
 ```
-/plugin install web-access --marketplace mahdyarief/web-access
+/plugin install web-access --marketplace ling9ling7/web-access
 ```
 
 During install, Claude Code asks for the plugin options. **All of them are optional**:
@@ -72,15 +72,15 @@ During install, Claude Code asks for the plugin options. **All of them are optio
 | **Exa API keys** | `exa_api_keys` | Comma separated. Leave empty to use Exa keyless. |
 | **Default search provider** | `search_provider` | Ignored in this fork (search is always 4 + 4). |
 
-The key fields are marked *sensitive*. Claude Code stores them in your OS credential store, not in `settings.json`, and they never pass through the chat. To change them later, run `/plugin configure web-access@mahdyarief` and then restart Claude Code (or reconnect `web-access` in `/mcp`).
+The key fields are marked *sensitive*. Claude Code stores them in your OS credential store, not in `settings.json`, and they never pass through the chat. To change them later, run `/plugin configure web-access@ling9ling7` and then restart Claude Code (or reconnect `web-access` in `/mcp`).
 
 From a shell (for scripts or CI):
 
 ```bash
-claude plugin marketplace add mahdyarief/web-access
-claude plugin install web-access@mahdyarief
+claude plugin marketplace add ling9ling7/web-access
+claude plugin install web-access@ling9ling7
 echo '{"tavily_api_keys":"tvly-aaa,tvly-bbb"}' \
-  | claude plugin configure web-access@mahdyarief --values-stdin
+  | claude plugin configure web-access@ling9ling7 --values-stdin
 ```
 
 The plugin bundles:
@@ -97,7 +97,7 @@ The plugin bundles:
 The server is client-agnostic. Its config and state live in plain files, not in any client-specific folder. Clone the repo and point your client at `server.js`:
 
 ```bash
-git clone https://github.com/mahdyarief/web-access.git
+git clone https://github.com/ling9ling7/web-access.git
 ```
 
 ```json
@@ -507,7 +507,7 @@ Credit numbers come from Tavily's credits documentation at the time of writing, 
 | Symptom | Cause and fix |
 |---|---|
 | `web-access` is missing from `/mcp`, or shows as failed | Node.js isn't on `PATH` or is older than 18.17. Run `node -v`, install a newer Node, and restart Claude Code. |
-| `No Tavily API keys configured` | Tavily is optional. Use `web_search` (Exa works keyless), or add keys with `/plugin configure web-access@mahdyarief`. |
+| `No Tavily API keys configured` | Tavily is optional. Use `web_search` (Exa works keyless), or add keys with `/plugin configure web-access@ling9ling7`. |
 | You set keys but `web_access_status` still shows none | Restart Claude Code after `/plugin configure`, because plugin options are passed when the server starts. Also check that Tavily keys start with `tvly-`. |
 | `All Tavily keys are cooling down` | Every key hit a rate or credit limit. Check `web_access_status` for the time left and the remaining credits, or add a key. Exa results are still returned meanwhile. To clear cooldowns early, delete the state file. |
 | `Exa error 429` with keyless Exa | You hit the anonymous rate limit. Add an Exa key (Tavily results are still returned meanwhile). |
@@ -528,15 +528,15 @@ Server logs go to stderr, so they appear in your MCP client's server log. They i
 ## Updating and uninstalling
 
 ```
-/plugin marketplace update mahdyarief
-/plugin update web-access@mahdyarief
+/plugin marketplace update ling9ling7
+/plugin update web-access@ling9ling7
 ```
 
 Restart Claude Code after updating. To remove the plugin:
 
 ```
-/plugin uninstall web-access@mahdyarief
-/plugin marketplace remove mahdyarief
+/plugin uninstall web-access@ling9ling7
+/plugin marketplace remove ling9ling7
 ```
 
 Your config, state and cache files (`~/.openclaude/web-access*.json`) are left untouched. Delete them yourself if you no longer need them.
@@ -546,7 +546,7 @@ Your config, state and cache files (`~/.openclaude/web-access*.json`) are left u
 ```
 .claude-plugin/
   plugin.json         plugin manifest + userConfig (keys)
-  marketplace.json    "mahdyarief" marketplace listing this plugin
+  marketplace.json    "ling9ling7" marketplace listing this plugin
   icon.png
 .github/workflows/    CI: tests on Node 18/20/22 × Linux/Windows, manifest checks
 .mcp.json             MCP server definition (passes plugin options as env)
@@ -575,7 +575,7 @@ test/                 node:test suite (mocked APIs + a local HTTP server)
 ## Development and releasing
 
 ```bash
-git clone https://github.com/mahdyarief/web-access.git
+git clone https://github.com/ling9ling7/web-access.git
 cd web-access
 npm test                          # fully mocked: no network, no keys
 claude plugin validate .          # validate the plugin manifest
@@ -591,8 +591,8 @@ To try local changes in Claude Code, add the folder as a marketplace: `/plugin m
 3. Run `npm test` and `claude plugin validate .`.
 4. Commit, push, and optionally tag with `claude plugin tag .`.
 
-Issues and pull requests are welcome at [github.com/mahdyarief/web-access](https://github.com/mahdyarief/web-access/issues).
+Issues and pull requests are welcome at [github.com/ling9ling7/web-access](https://github.com/ling9ling7/web-access/issues).
 
 ## License
 
-[MIT](LICENSE) © mahdyarief
+[MIT](LICENSE) © mahdyarief & ling9ling7

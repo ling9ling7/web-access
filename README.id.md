@@ -2,7 +2,7 @@
 
 <img src=".claude-plugin/icon.png" alt="" width="96" align="right">
 
-[English](README.md) · [Changelog](CHANGELOG.md) · Lisensi MIT · [![test](https://github.com/mahdyarief/web-access/actions/workflows/test.yml/badge.svg)](https://github.com/mahdyarief/web-access/actions/workflows/test.yml)
+[English](README.md) · [Changelog](CHANGELOG.md) · Lisensi MIT · [![test](https://github.com/ling9ling7/web-access/actions/workflows/test.yml/badge.svg)](https://github.com/ling9ling7/web-access/actions/workflows/test.yml)
 
 Server [MCP](https://modelcontextprotocol.io) lokal tanpa dependensi, dikemas sebagai plugin Claude Code, yang memberi agen AI akses web:
 
@@ -30,14 +30,14 @@ Bisa dipakai di Windows, macOS, dan Linux.
 ### Plugin Claude Code (disarankan)
 
 ```
-/plugin marketplace add mahdyarief/web-access
-/plugin install web-access@mahdyarief
+/plugin marketplace add ling9ling7/web-access
+/plugin install web-access@ling9ling7
 ```
 
 Di Claude Code 2.1.275 ke atas, cukup satu perintah:
 
 ```
-/plugin install web-access --marketplace mahdyarief/web-access
+/plugin install web-access --marketplace ling9ling7/web-access
 ```
 
 Saat instalasi, Claude Code menanyakan opsi berikut. **Semuanya opsional**:
@@ -48,14 +48,14 @@ Saat instalasi, Claude Code menanyakan opsi berikut. **Semuanya opsional**:
 | **Exa API keys** | Pisahkan dengan koma. Kosongkan untuk memakai Exa tanpa key. |
 | **Default search provider** | `auto` (default), `exa`, `tavily`, atau `both`. |
 
-Key disimpan di penyimpanan kredensial OS, bukan di `settings.json`, dan tidak pernah lewat chat. Untuk mengubahnya, jalankan `/plugin configure web-access@mahdyarief` lalu restart Claude Code.
+Key disimpan di penyimpanan kredensial OS, bukan di `settings.json`, dan tidak pernah lewat chat. Untuk mengubahnya, jalankan `/plugin configure web-access@ling9ling7` lalu restart Claude Code.
 
 Lewat terminal:
 
 ```bash
-claude plugin marketplace add mahdyarief/web-access
-claude plugin install web-access@mahdyarief
-echo '{"tavily_api_keys":"tvly-aaa,tvly-bbb"}' | claude plugin configure web-access@mahdyarief --values-stdin
+claude plugin marketplace add ling9ling7/web-access
+claude plugin install web-access@ling9ling7
+echo '{"tavily_api_keys":"tvly-aaa,tvly-bbb"}' | claude plugin configure web-access@ling9ling7 --values-stdin
 ```
 
 Plugin ini berisi:
@@ -218,7 +218,7 @@ Error jaringan dan 5xx juga membuat request mencoba key berikutnya. Error lain (
 | Gejala | Penyebab dan solusi |
 |---|---|
 | `web-access` tidak muncul atau gagal di `/mcp` | Node.js belum terpasang atau versinya di bawah 18.17. Cek `node -v`, lalu restart Claude Code. |
-| `No Tavily API keys configured` | Tavily opsional. Pakai `web_search` (Exa tanpa key), atau tambahkan key lewat `/plugin configure web-access@mahdyarief`. |
+| `No Tavily API keys configured` | Tavily opsional. Pakai `web_search` (Exa tanpa key), atau tambahkan key lewat `/plugin configure web-access@ling9ling7`. |
 | Key sudah diisi tapi status masih kosong | Restart Claude Code setelah `/plugin configure`. Pastikan juga key Tavily diawali `tvly-`. |
 | `All Tavily keys are cooling down` | Semua key kena limit. Cek sisa waktunya di `web_access_status`, sementara pakai `provider: "exa"`, atau tambah key. |
 | `Exa error 429` tanpa key | Batas Exa untuk pemakaian tanpa key tercapai. Tambahkan key Exa atau Tavily. |
@@ -234,15 +234,15 @@ Error jaringan dan 5xx juga membuat request mencoba key berikutnya. Error lain (
 ## Update dan uninstall
 
 ```
-/plugin marketplace update mahdyarief
-/plugin update web-access@mahdyarief
+/plugin marketplace update ling9ling7
+/plugin update web-access@ling9ling7
 ```
 
 Restart Claude Code setelah update. Untuk menghapus plugin:
 
 ```
-/plugin uninstall web-access@mahdyarief
-/plugin marketplace remove mahdyarief
+/plugin uninstall web-access@ling9ling7
+/plugin marketplace remove ling9ling7
 ```
 
 File config, status, dan cache Anda (`~/.openclaude/web-access*.json`) tidak ikut dihapus.
@@ -258,4 +258,4 @@ Untuk merilis versi baru: naikkan `version` di `.claude-plugin/plugin.json` **da
 
 ## Lisensi
 
-[MIT](LICENSE) © mahdyarief
+[MIT](LICENSE) © mahdyarief & ling9ling7

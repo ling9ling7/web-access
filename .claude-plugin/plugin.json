@@ -1,13 +1,13 @@
 {
   "name": "web-access",
   "version": "1.6.0",
-  "description": "Web search (Exa + Tavily with API key rotation, multi-query, date/domain filters), web pages as Markdown (HTML, PDF, JS-rendered, find-in-page), site map/crawl, GitHub search and read, daily budgets — a local zero-dependency MCP server. Exa works without any key.",
+  "description": "Web search (Exa + Tavily with API key rotation, date/domain filters), web pages as Markdown (HTML, PDF, JS-rendered, find-in-page), site map/crawl, GitHub search and read, daily budgets — a local zero-dependency MCP server. Exa works without any key.",
   "author": {
-    "name": "mahdyarief",
-    "url": "https://github.com/mahdyarief"
+    "name": "ling9ling7",
+    "url": "https://github.com/ling9ling7"
   },
-  "homepage": "https://github.com/mahdyarief/web-access",
-  "repository": "https://github.com/mahdyarief/web-access",
+  "homepage": "https://github.com/ling9ling7/web-access",
+  "repository": "https://github.com/ling9ling7/web-access",
   "license": "MIT",
   "keywords": [
     "web",
@@ -32,13 +32,6 @@
       "title": "Exa API keys",
       "description": "Optional. One or more Exa keys, comma separated — rotated automatically. Leave empty to use Exa keyless (anonymous, lower limits).",
       "sensitive": true,
-      "required": false
-    },
-    "search_provider": {
-      "type": "string",
-      "title": "Default search provider",
-      "description": "auto (Exa first, Tavily fallback), exa, tavily, or both (merge results from both; uses credits on both).",
-      "default": "auto",
       "required": false
     }
   }
