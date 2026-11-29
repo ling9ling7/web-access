@@ -157,7 +157,25 @@ const TOOLS = [
         },
         systemPrompt: { type: "string", description: "Extra instructions: source preferences, dedupe rules, output style." },
         outputSchema: { type: "object", description: "JSON Schema for validated structured output in the result." },
-        budget: { type: "object", description: "Caps for this run, e.g. { maxCostDollars: 1, maxDurationSeconds: 300 }. Exa requires maxCostDollars >= 1." },
+        budget: {
+          type: "object",
+          description:
+            "Caps for this run: maxCostDollars $1–$100 (values above the project's $5 per-call cap are clamped) and optional maxDurationSeconds 300–10800 (ultra only).",
+          properties: {
+            maxCostDollars: {
+              type: "number",
+              minimum: 1,
+              maximum: 100,
+              description: "Per-run cost ceiling. Exa accepts $1–$100; the project clamps to a $5 per-call cap.",
+            },
+            maxDurationSeconds: {
+              type: "integer",
+              minimum: 300,
+              maximum: 10800,
+              description: "Soft wall-clock ceiling for the run (5 min–3 h); applies to the ultra effort.",
+            },
+          },
+        },
         dataSources: {
           type: "array",
           items: { type: "object" },

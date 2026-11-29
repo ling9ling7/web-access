@@ -29,6 +29,7 @@ const _memRes = { exa: new Map(), tavily: new Map() }; // memory-only mode (stat
 const PER_CALL_CAP = { exa: 5, tavily: 100 }; // hard per-call cap for expensive one-shot calls
 const DEFAULT_RES_TTL_MS = 10 * 60 * 1000; // a plain call's reservation lapses after this
 const SETTLED_CAP = 200; // keep the dedupe list bounded
+const AGENT_LEDGER_CAP = 500; // bound the agent-run reconciliation records
 
 // Instance identity for this process: the pid ALONE is not proof of
 // ownership — the OS reuses pids. Each reservation records pid + start-time
@@ -181,10 +182,8 @@ function reapReservations(data, now) {
     const ttl = Number(r.ttl);
     const limit = Number.isFinite(ttl) && ttl > 0 ? ttl : (Number(r.at) || now) + DEFAULT_RES_TTL_MS;
     // Keep only while the window is open AND the owner is still plausibly
-    // there. Out of the window → reap at the estimate no matter what (a
-    // late settle of the same reservation id is still possible and is then
-    // handled conservatively by the settled-dedupe list; an orphaned
-    // record must never occupy the budget forever, e.g. behind a
+    // there. Out of the window → reap at the estimate no matter what (an
+    // orphaned record must never occupy the budget forever, e.g. behind a
     // live-reused pid that can't be told apart on Windows). Inside the
     // window but the owner is provably gone (ESRCH, or a /proc start-time
     // mismatch on Linux) → reap early, booking the estimate.
@@ -192,10 +191,37 @@ function reapReservations(data, now) {
     const est = Number(r.est) || 0;
     s[r.provider] = round6((s[r.provider] || 0) + est);
     s[`${r.provider}Estimated`] = round6((s[`${r.provider}Estimated`] || 0) + est); // booked as an estimate
-    pushSettled(data, `reaped:${id}`);
+    // The RAW id (not "reaped:<id>"): a late settle/release of this same
+    // reservation is then deduped by the settled list instead of re-booking.
+    pushSettled(data, id);
+    if (r.runId) {
+      // agent run: this is PROVISIONAL — the run may still be upstream. A
+      // later actual cost reconciles against this entry (settleAgent); the
+      // estimate is never the final word while one is reachable.
+      putAgentLedger(data, id, r.runId, r.provider, est, "reaped-estimated");
+    }
     delete data.reservations[id];
   }
+  if (data.agentLedger) {
+    for (const k of Object.keys(data.agentLedger)) {
+      if (data.agentLedger[k].date !== today()) delete data.agentLedger[k]; // final entries roll over with spend
+    }
+  }
   return s;
+}
+
+/** Add/merge one agent-run ledger entry; only reaped entries are ever overwritten later (by settleAgent). */
+function putAgentLedger(data, resId, runId, provider, estBooked, status, extra = {}) {
+  data.agentLedger = data.agentLedger || {};
+  data.agentLedger[resId] = { runId, provider, estBooked, at: Date.now(), date: today(), status, ...extra };
+  const ids = Object.keys(data.agentLedger);
+  if (ids.length > AGENT_LEDGER_CAP) {
+    ids
+      .map((id) => [id, Number(data.agentLedger[id].at) || 0])
+      .sort((a, b) => a[1] - b[1])
+      .slice(0, ids.length - AGENT_LEDGER_CAP)
+      .forEach(([id]) => delete data.agentLedger[id]);
+  }
 }
 
 function book(data, provider, amount, { estimated = false } = {}) {
@@ -394,6 +420,108 @@ function release(provider, id) {
   return done;
 }
 
+/**
+ * Link a run id to its reservation (agent create: the id is only known after
+ * the API answers). Persisted in the state file so any later process can
+ * recover the association after a restart. No-op when the state file is off
+ * (the process-local map in exa-client covers that mode).
+ */
+function attachRun(provider, resId, runId) {
+  if (typeof resId !== "string" || typeof runId !== "string" || !runId) return false;
+  if (!stateFile()) return true;
+  let ok = false;
+  withBudgetLock(() =>
+    updateStateFile((data) => {
+      const r = data.reservations?.[resId];
+      if (r && r.provider === provider) {
+        r.runId = runId;
+        ok = true;
+      }
+    })
+  );
+  return ok;
+}
+
+/** Find the reservation — or the reaped ledger entry — that a run id belongs to. */
+function agentReservationFor(provider, runId) {
+  if (typeof runId !== "string" || !runId) return null;
+  if (!stateFile()) return null;
+  const st = readStateFile() || {};
+  for (const [resId, r] of Object.entries(st.reservations || {})) {
+    if (r && r.provider === provider && r.runId === runId) return { resId, est: Number(r.est) || 0 };
+  }
+  for (const [resId, e] of Object.entries(st.agentLedger || {})) {
+    if (e && e.provider === provider && e.runId === runId) return { resId, est: Number(e.estBooked) || 0, ledger: e };
+  }
+  return null;
+}
+
+/**
+ * Settle an agent reservation, or reconcile one the reaper already booked at
+ * its estimate. Exactly one final amount per reservation:
+ *  - pending + actual        → book the actual
+ *  - pending + no actual     → book the estimate (marked as such)
+ *  - reaped-estimated + actual → delta-reconcile: correct the estimate, never add again
+ *  - reaped-estimated + no actual → confirm the estimate as final
+ *  - any final ledger status → no-op (duplicate notices settle once)
+ */
+function settleAgent(provider, resId, actual, opts = {}) {
+  if (typeof resId !== "string") return false;
+  const real = numOrNull(actual);
+  if (!stateFile()) {
+    const mem = _memRes[provider];
+    if (!mem || !mem.has(resId)) return false; // settled or released already — idempotent
+    const est = mem.get(resId);
+    mem.delete(resId);
+    record(provider, real !== null ? real : est, { estimated: real === null || !!opts.estimated });
+    return true;
+  }
+  let applied = false;
+  withBudgetLock(() =>
+    updateStateFile((data) => {
+      normalizeSpend(data); // the reaper may have already reaped this reservation
+      const res = data.reservations?.[resId];
+      if (res && res.provider === provider) {
+        delete data.reservations[resId];
+        const s = data.spend;
+        const amt = real !== null ? real : Number(res.est) || 0;
+        s[provider] = round6((s[provider] || 0) + amt);
+        s[`${provider}Requests`] = (s[`${provider}Requests`] || 0) + 1;
+        if (real === null || opts.estimated) s[`${provider}Estimated`] = round6((s[`${provider}Estimated`] || 0) + amt);
+        putAgentLedger(
+          data,
+          resId,
+          res.runId || null,
+          provider,
+          amt,
+          real !== null ? "settled" : "settled-estimated",
+          real !== null ? { actual: real } : {}
+        );
+        pushSettled(data, resId);
+        applied = true;
+      } else {
+        const entry = (data.agentLedger || {})[resId];
+        if (entry && entry.provider === provider && entry.status === "reaped-estimated" && real !== null) {
+          // reconciliation: the reaper booked estBooked provisionally; replace it
+          // with the actual (a correction, which may be negative)
+          const s = data.spend;
+          const delta = round6(real - (Number(entry.estBooked) || 0));
+          s[provider] = round6((s[provider] || 0) + delta);
+          s[`${provider}Estimated`] = round6((s[`${provider}Estimated`] || 0) + delta);
+          entry.status = "reconciled";
+          entry.actual = real;
+          applied = true;
+        } else if (entry && entry.provider === provider && entry.status === "reaped-estimated") {
+          entry.status = "confirmed-estimated"; // no cost ever reported: the estimate stands
+          applied = true;
+        }
+        // final status or unknown id: already accounted — never a double count
+      }
+    })
+  );
+  return applied;
+}
+
 /** Pending reservation total right now (all processes, state-file mode). */
 function reserved(provider) {
   if (!stateFile()) {
@@ -433,6 +561,9 @@ module.exports = {
   reserve,
   settle,
   release,
+  attachRun,
+  agentReservationFor,
+  settleAgent,
   capPerCall,
   reserved,
   describe,

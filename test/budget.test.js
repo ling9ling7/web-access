@@ -31,11 +31,11 @@ test("exa agent: a user budget under the cap is clamped nowhere and mirrored int
   env = setup({ exa: { keys: ["e-1"] } }, (call) =>
     call.url === CREATE_URL ? ok({ id: "a1", status: "queued" }) : ok({ id: "a1", status: "queued" })
   );
-  await env.tools.dispatchTool("web_research", { query: "q", budget: { maxCostDollars: 0.8 }, waitSeconds: 0.2 });
+  await env.tools.dispatchTool("web_research", { query: "q", budget: { maxCostDollars: 2 }, waitSeconds: 0.2 });
   const body = env.calls.find((c) => c.url === CREATE_URL).body;
-  assert.deepEqual(body.budget, { maxCostDollars: 0.8 }, "under the cap: sent as-is");
+  assert.deepEqual(body.budget, { maxCostDollars: 2 }, "under the cap: sent as-is");
   const st = stateOf(env);
-  const pending = Object.values(st.reservations || {}).filter((r) => r.est === 0.8);
+  const pending = Object.values(st.reservations || {}).filter((r) => r.est === 2);
   assert.equal(pending.length, 1, "the running reservation matches the wire budget exactly");
 });
 
@@ -49,17 +49,34 @@ test("exa agent: a user budget above the cap is clamped on the wire AND in the r
   assert.ok(!Object.values(stateOf(env).reservations || {}).some((r) => r.est > 5), "the reservation honors the cap");
 });
 
-test("exa agent: no/invalid user budget still gets a protective wire cap", async () => {
-  for (const [label, budgetArg] of [["none", undefined], ["negative", { maxCostDollars: -3 }], ["nan", { maxCostDollars: "x" }]]) {
+test("exa agent: no user budget still gets a protective wire cap", async () => {
+  env = setup({ exa: { keys: ["e-1"] } }, (call) =>
+    call.url === CREATE_URL ? ok({ id: "a3", status: "queued" }) : ok({ id: "a3", status: "queued" })
+  );
+  await env.tools.dispatchTool("web_research", { query: "q", effort: "low", waitSeconds: 0.2 });
+  const body = env.calls.find((c) => c.url === CREATE_URL).body;
+  assert.ok(
+    body.budget && body.budget.maxCostDollars > 0 && body.budget.maxCostDollars <= 5,
+    `wire maxCostDollars=${body.budget?.maxCostDollars} stays within the project cap`
+  );
+});
+
+test("exa agent: an invalid user budget is rejected with a parameter error, never patched over", async () => {
+  for (const [label, budgetArg] of [
+    ["negative", { maxCostDollars: -3 }],
+    ["below the $1 minimum", { maxCostDollars: 0.5 }],
+    ["non-numeric string", { maxCostDollars: "x" }],
+    ["too long a duration", { maxDurationSeconds: 20000 }],
+  ]) {
     env = setup({ exa: { keys: ["e-1"] } }, (call) =>
       call.url === CREATE_URL ? ok({ id: "a3", status: "queued" }) : ok({ id: "a3", status: "queued" })
     );
-    await env.tools.dispatchTool("web_research", { query: "q", budget: budgetArg, waitSeconds: 0.2, effort: "low" });
-    const body = env.calls.find((c) => c.url === CREATE_URL).body;
-    assert.ok(
-      body.budget && body.budget.maxCostDollars > 0 && body.budget.maxCostDollars <= 5,
-      `${label}: wire maxCostDollars=${body.budget?.maxCostDollars} stays within the project cap`
+    await assert.rejects(
+      env.tools.dispatchTool("web_research", { query: "q", budget: budgetArg, effort: "low", waitSeconds: 0.2 }),
+      label.includes("duration") ? /maxDurationSeconds/ : /maxCostDollars/,
+      `${label}: rejected up front`
     );
+    assert.equal(env.calls.length, 0, `${label}: no HTTP request was sent`);
   }
 });
 

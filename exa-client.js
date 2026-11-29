@@ -39,9 +39,9 @@ function exaSpend() {
 
 // Exa REST pay-as-you-go rates (exa.ai/pricing, fetched 2026-11-29), USD per
 // request. Base prices include up to 10 results; every result above 10 adds
-// $1/1k. AI page summaries add $1/1k pages. Contents bills $1/1k pages per
-// content type — one page with text AND highlights counts twice, so we
-// reserve for the two types our /contents calls return by default.
+// $1/1k. AI page summaries add $1/1k pages. Contents bills $1/1k pages PER
+// requested content type — only the types the call asks for are reserved
+// (a text-only /contents call costs half what text+highlights does).
 const EXA_SEARCH_USD = { lite: 0.004, auto: 0.007, deep: 0.012 }; // deep covers deep-lite too
 const EXA_EXTRA_RESULT_USD = 0.001;
 const EXA_ANSWER_USD = 0.005;
@@ -62,7 +62,10 @@ function estimateExaCost(endpoint, payload = {}) {
       return EXA_ANSWER_USD;
     case "/contents": {
       const n = Array.isArray(payload.urls) && payload.urls.length ? payload.urls.length : 1;
-      const types = 2; // text + highlights, the two types Exa returns by default
+      // Bill per requested content type: only the types the call asks for
+      // (text / highlights / summary) count. A text-only call reserves one
+      // type, not two — reserving a type that is never fetched over-books.
+      const types = [payload.text, payload.highlights, payload.summary].filter(Boolean).length;
       return Math.round(n * types * EXA_CONTENTS_USD_PER_PAGE_TYPE * 1e6) / 1e6;
     }
     default:
@@ -70,8 +73,7 @@ function estimateExaCost(endpoint, payload = {}) {
   }
 }
 
-const EXA_CALL_EST = 0.005; // nominal floor reserved for the /agent/runs create call itself
-const _agentReserved = new Map(); // runId → { resId, est } (set at create, settled when cost is reported)
+const _agentReserved = new Map(); // runId → { resId, est }: this process's mirror of the shared runId↔reservation link; cross-process recovery reads the state file
 
 /** Error that is worth retrying with another key (or keyless). */
 class RetryableError extends Error {}
@@ -159,18 +161,31 @@ async function httpError(response, key) {
 
 // ── REST (keyed) ─────────────────────────────────────────────
 
-async function restPost(endpoint, body, key, timeoutMs, est) {
-  budget.assertBudget("exa");
-  const resId = budget.reserve("exa", est ?? estimateExaCost(endpoint, body));
+/**
+ * POST a keyed Exa REST endpoint.
+ * est: the reservation estimate for a call the caller has NOT pre-reserved.
+ * opts.reservation: the caller already reserved and owns the id (agent
+ * create) — no second reservation is made, so one logical request can never
+ * occupy the budget twice.
+ * opts.settleOnOk === false: on success the reservation stays PENDING and
+ * the caller's lifecycle settles it later (an agent run keeps running after
+ * the create response).
+ */
+async function restPost(endpoint, body, key, timeoutMs, est, opts = {}) {
+  const owned = typeof opts.reservation === "string";
+  if (!owned) budget.assertBudget("exa");
+  const resId = owned ? opts.reservation : budget.reserve("exa", est ?? estimateExaCost(endpoint, body));
   const done = { v: false };
   const finishOk = (cost) => {
     if (done.v) return;
     done.v = true;
+    if (owned && opts.settleOnOk === false) return; // the run owns the reservation from here
     budget.settle("exa", resId, cost, { estimated: true }); // costDollars is an API estimate, not an invoice
   };
   const finishFail = () => {
     if (done.v) return;
     done.v = true;
+    if (owned) return; // the caller owns the reservation: it releases only when it gives up
     budget.release("exa", resId); // a failed request releases its reservation, books nothing
   };
   let response;
@@ -348,16 +363,53 @@ async function exaContents(url) {
 
 const AGENT_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "ultra", "auto"];
 const AGENT_TERMINAL = new Set(["completed", "failed", "cancelled"]);
-// Run ids whose cost was already recorded: resuming a completed run twice
-// must not double-count spend (process-local guard).
+// Run ids whose cost was already recorded: a terminal run polled or resumed
+// any number of times is booked exactly once (process-local guard; the
+// shared ledger dedupes across processes).
 const _agentRecorded = new Set();
 
 // Exa agent pricing (exa.ai docs, fetched 2026-11-29): fixed efforts are a
 // flat per-request price; auto/ultra are metered with per-run caps.
-// budget.maxCostDollars accepts $1–$100 and hard-caps metered runs.
+// budget.maxCostDollars accepts $1–$100; maxDurationSeconds 300–10800 (ultra only).
 const AGENT_FIXED_USD = { minimal: 0.012, low: 0.025, medium: 0.1, high: 0.5, xhigh: 1 };
 const AGENT_DEFAULT_CAP_USD = { auto: 5, ultra: 20 };
-const RESEARCH_RES_TTL_MS = 10 * 60 * 1000; // 5 min wait cap + 5 min grace
+const AGENT_COST_MIN_USD = 1;
+const AGENT_COST_MAX_USD = 100;
+const AGENT_DURATION_MIN_S = 300;
+const AGENT_DURATION_MAX_S = 10800;
+// Reservation window for agent runs: a run can work for hours, so it must
+// not lap like a REST call's. Past the window the reaper books a PROVISIONAL
+// estimate that stays reconcilable against the real cost — never final.
+const AGENT_RES_TTL_MS =
+  Number(process.env.WEB_ACCESS_AGENT_RES_TTL_MS) > 0
+    ? Number(process.env.WEB_ACCESS_AGENT_RES_TTL_MS)
+    : 60 * 60 * 1000;
+const AGENT_RES_GRACE_MS = 5 * 60 * 1000; // settle window after an explicit duration cap
+
+/** Budget params are rejected up front; they are never silently patched over. */
+function validateAgentBudget(runBudget) {
+  if (runBudget == null) return;
+  if (typeof runBudget !== "object" || Array.isArray(runBudget))
+    throw new Error("budget must be an object (maxCostDollars / maxDurationSeconds)");
+  const v = runBudget.maxCostDollars;
+  if (v != null) {
+    if (typeof v !== "number" || !Number.isFinite(v))
+      throw new Error(
+        `budget.maxCostDollars must be a number ($${AGENT_COST_MIN_USD}–$${AGENT_COST_MAX_USD}); got ${JSON.stringify(v)}`
+      );
+    if (v < AGENT_COST_MIN_USD || v > AGENT_COST_MAX_USD)
+      throw new Error(
+        `budget.maxCostDollars accepts $${AGENT_COST_MIN_USD} to $${AGENT_COST_MAX_USD} (Exa Agent API); got $${v}`
+      );
+  }
+  const d = runBudget.maxDurationSeconds;
+  if (d != null) {
+    if (typeof d !== "number" || !Number.isInteger(d) || d < AGENT_DURATION_MIN_S || d > AGENT_DURATION_MAX_S)
+      throw new Error(
+        `budget.maxDurationSeconds accepts an integer ${AGENT_DURATION_MIN_S}–${AGENT_DURATION_MAX_S} (ultra only); got ${JSON.stringify(d)}`
+      );
+  }
+}
 
 /**
  * One effective budget number, shared by the wire request and the internal
@@ -396,33 +448,40 @@ async function restGet(endpoint, key, timeoutMs) {
 }
 
 function recordAgentCost(run) {
-  const cost = Number(run?.costDollars?.total ?? run?.costDollars);
-  if (!Number.isFinite(cost) || cost < 0) {
-    // terminal run without a reported cost: settle conservatively (books the estimate)
-    const id = run?.id || run?.runId || run?.requestId;
-    if (id && !_agentRecorded.has(id)) {
-      _agentRecorded.add(id);
-      const meta = _agentReserved.get(id);
-      if (meta) _agentReserved.delete(id);
-      budget.settle("exa", meta?.resId, undefined, { estimated: true });
-    }
-    return;
-  }
   const id = run?.id || run?.runId || run?.requestId;
-  if (id && _agentRecorded.has(id)) return;
+  if (id && _agentRecorded.has(id)) return; // a terminal run is booked once, however often polled
   if (id) _agentRecorded.add(id);
-  const meta = id ? _agentReserved.get(id) : undefined;
-  if (meta) _agentReserved.delete(id);
-  _spend.total = Math.round((_spend.total + cost) * 1e6) / 1e6;
-  _spend.requests += 1;
-  budget.settle("exa", meta?.resId, cost, { estimated: true }); // real run cost, marked as estimate-class data
+  const cost = Number(run?.costDollars?.total ?? run?.costDollars);
+  const hasCost = Number.isFinite(cost) && cost >= 0;
+  const local = id ? _agentReserved.get(id) : undefined;
+  if (local) _agentReserved.delete(id);
+  // this process's link, else the shared one (another process / after restart)
+  const link = local || (id ? budget.agentReservationFor("exa", id) : null);
+  if (hasCost) {
+    _spend.total = Math.round((_spend.total + cost) * 1e6) / 1e6;
+    _spend.requests += 1;
+  }
+  if (link?.resId) {
+    // settles the pending reservation, or reconciles one the reaper already
+    // booked at its estimate — one final amount either way, never both
+    budget.settleAgent("exa", link.resId, hasCost ? cost : undefined, { estimated: hasCost });
+  } else if (hasCost) {
+    budget.record("exa", cost, { estimated: true }); // no reservation known (state off / pruned): book it once
+  }
+  // no cost and no link: a pending reservation is reaped on its own schedule
+  // and stays reconcilable; nothing to book now
 }
 
 async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchema, budget: runBudget, dataSources, previousRunId }) {
+  validateAgentBudget(runBudget); // parameter errors are rejected, not patched over
   const effective = effectiveAgentBudget(effort, runBudget);
-  const resId = budget.reserve("exa", effective, {
-    ttlMs: Math.max(RESEARCH_RES_TTL_MS, Number(runBudget?.maxDurationSeconds) * 1000 || 0),
-  });
+  const durS = Number(runBudget?.maxDurationSeconds);
+  // An explicit duration caps the run: reserve it plus a settle grace window.
+  // Without one the run can go hours: reserve AGENT_RES_TTL_MS instead; past
+  // it the reaper books a provisional estimate, never a final one.
+  const ttlMs = Number.isFinite(durS) && durS > 0 ? durS * 1000 + AGENT_RES_GRACE_MS : AGENT_RES_TTL_MS;
+  const resId = budget.reserve("exa", effective, { ttlMs });
+  if (!resId) throw new Error("Could not reserve the agent budget");
   const body = { query };
   if (effort) body.effort = effort;
   if (systemPrompt) body.systemPrompt = systemPrompt;
@@ -434,8 +493,11 @@ async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchem
   if (previousRunId) body.previousRunId = previousRunId;
   let run;
   try {
+    // ONE reservation for the whole logical request: the caller's owns the
+    // create call AND the run's lifetime — no second reservation inside
+    // restPost, and nothing settles until the run is terminal
     run = await withRotation(
-      async (key, t) => restPost("/agent/runs", body, key, t, EXA_CALL_EST),
+      async (key, t) => restPost("/agent/runs", body, key, t, undefined, { reservation: resId, settleOnOk: false }),
       { allowKeyless: false }
     );
   } catch (err) {
@@ -443,15 +505,21 @@ async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchem
     throw err;
   }
   const id = run?.id || run?.runId || run?.requestId;
-  if (id) _agentReserved.set(id, { resId, est: effective });
-  else budget.release("exa", resId);
+  if (id) {
+    _agentReserved.set(id, { resId, est: effective });
+    budget.attachRun("exa", resId, id); // durable runId ↔ reservation link in the state file
+  } else {
+    budget.settle("exa", resId, undefined, { estimated: true }); // the create call happened: book the estimate
+  }
   return run;
 }
 
 async function exaAgentGet(runId) {
-  return withRotation(async (key, t) => restGet(`/agent/runs/${encodeURIComponent(runId)}`, key, t), {
+  const run = await withRotation(async (key, t) => restGet(`/agent/runs/${encodeURIComponent(runId)}`, key, t), {
     allowKeyless: false,
   });
+  if (run && AGENT_TERMINAL.has(run.status)) recordAgentCost(run); // deduped by run id
+  return run;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -506,4 +574,5 @@ module.exports = {
   AGENT_TERMINAL,
   estimateExaCost,
   effectiveAgentBudget,
+  validateAgentBudget,
 };

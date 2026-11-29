@@ -107,8 +107,20 @@ test("exa /search: numResults above 10 and summaries add to the estimate (unit c
   assert.equal(estimateExaCost("/search", { type: "auto", numResults: 25 }), 0.022, "base + 15 extra results × $0.001");
   assert.equal(estimateExaCost("/search", { type: "deep", numResults: 10 }), 0.012, "deep base");
   assert.equal(estimateExaCost("/answer", {}), 0.005, "answer flat price");
-  assert.equal(estimateExaCost("/contents", { urls: ["https://a", "https://b"] }), 0.004, "2 pages × 2 content types");
-  assert.equal(estimateExaCost("/contents", { urls: ["https://a"] }), 0.002, "1 page × 2 content types");
+});
+
+test("exa /contents: the estimate counts only the content types the request asks for", () => {
+  const { estimateExaCost } = exaClient();
+  assert.equal(estimateExaCost("/contents", { urls: ["a"], text: true }), 0.001, "one page, text only");
+  assert.equal(estimateExaCost("/contents", { urls: ["a"], text: true, highlights: true }), 0.002, "text + highlights");
+  assert.equal(estimateExaCost("/contents", { urls: ["a", "b", "c"], text: true }), 0.003, "three pages, text only");
+  assert.equal(
+    estimateExaCost("/contents", { urls: ["a", "b"], text: true, highlights: { type: "text" }, summary: true }),
+    0.006,
+    "two pages × three requested types"
+  );
+  assert.equal(estimateExaCost("/contents", { urls: ["a"] }), 0, "no content type requested → nothing reserved");
+  assert.equal(estimateExaCost("/contents", { urls: "nope", text: true }), 0.001, "invalid urls fall back to one page");
 });
 
 test("exa /search: a reported costDollars settles the real amount, not the estimate", async () => {
@@ -160,4 +172,158 @@ test("exa: concurrent in-process reservations against the budget cannot over-com
   }
   assert.equal(okCount, 3, "3 × 0.3 fit under $1; 4 × 0.3 does not");
   assert.equal(b.reserved("exa"), 0.9, "the in-flight reservations are visible");
+});
+
+// ── 4. Agent lifecycle: one reservation per run, gate table, validation,
+//    and reconcile-after-reap instead of double booking ─────────────────
+
+test("agent: one create makes exactly one reservation, carrying the run id", async () => {
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 1 }, tavily: {} }, researchHandler());
+  await env.tools.dispatchTool("web_research", { query: "q", effort: "low", waitSeconds: 0.2 });
+  const res = Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa");
+  assert.equal(res.length, 1, "one logical create = one reservation (no double reserve)");
+  assert.equal(res[0].est, 1, "the reservation is the effective wire budget");
+  assert.equal(res[0].runId, "r-wire", "the run id is persisted on the reservation");
+});
+
+test("agent: the gate table — daily budget vs per-run budget", async () => {
+  // $5 daily / $1 run → allowed
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 5 }, tavily: {} }, researchHandler());
+  await env.tools.dispatchTool("web_research", { query: "q", effort: "low", waitSeconds: 0.2 });
+  assert.ok(Object.values(stateOf().reservations || {}).length >= 1, "the run reserved its $1");
+  env.cleanup();
+
+  // $0.99 daily / $1 run → refused before any HTTP
+  let calls = 0;
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 0.99 }, tavily: {} }, (c) => {
+    calls++;
+    return ok({ id: "r", status: "queued" });
+  });
+  await assert.rejects(
+    env.tools.dispatchTool("web_research", { query: "q", effort: "low", waitSeconds: 0.2 }),
+    /budget/i
+  );
+  assert.equal(calls, 0, "the refused create never reached the API");
+  env.cleanup();
+
+  // $2 daily / user budget $3 → refused (3 > 2, even after the cap clamp)
+  calls = 0;
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 2 }, tavily: {} }, (c) => {
+    calls++;
+    return ok({ id: "r", status: "queued" });
+  });
+  await assert.rejects(
+    env.tools.dispatchTool("web_research", {
+      query: "q",
+      budget: { maxCostDollars: 3 },
+      effort: "low",
+      waitSeconds: 0.2,
+    }),
+    /budget/i
+  );
+  assert.equal(calls, 0, "an un-reservable run never reaches the paid API");
+});
+
+test("agent: maxCostDollars and maxDurationSeconds are validated at the boundary", async () => {
+  for (const v of [0.5, 0.99, 0, 0.01, -1, 101, NaN, Infinity, "5", true]) {
+    env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, () => ok({ id: "r", status: "queued" }));
+    await assert.rejects(
+      env.tools.dispatchTool("web_research", {
+        query: "q",
+        budget: { maxCostDollars: v },
+        effort: "low",
+        waitSeconds: 0.2,
+      }),
+      /maxCostDollars/,
+      `maxCostDollars=${JSON.stringify(v)} rejected up front`
+    );
+    assert.equal(env.calls.length, 0, `no HTTP for maxCostDollars=${JSON.stringify(v)}`);
+    env.cleanup();
+  }
+  for (const v of [60, 10801, 300.5, "300"]) {
+    env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, () => ok({ id: "r", status: "queued" }));
+    await assert.rejects(
+      env.tools.dispatchTool("web_research", {
+        query: "q",
+        budget: { maxDurationSeconds: v },
+        effort: "ultra",
+        waitSeconds: 0.2,
+      }),
+      /maxDurationSeconds/,
+      `maxDurationSeconds=${JSON.stringify(v)} rejected up front`
+    );
+    assert.equal(env.calls.length, 0);
+    env.cleanup();
+  }
+  // official bounds pass: $1 exactly, $100 (clamped to the project cap on the wire)
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, researchHandler());
+  await env.tools.dispatchTool(
+    "web_research",
+    { query: "q", effort: "ultra", budget: { maxCostDollars: 1, maxDurationSeconds: 300 }, waitSeconds: 0.2 }
+  );
+  let body = env.calls.find((c) => c.url === CREATE_URL).body;
+  assert.equal(body.budget.maxCostDollars, 1, "$1 is the official minimum, accepted");
+  assert.equal(body.budget.maxDurationSeconds, 300, "a valid duration passes through");
+  env.cleanup();
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, researchHandler());
+  await env.tools.dispatchTool(
+    "web_research",
+    { query: "q", effort: "ultra", budget: { maxCostDollars: 100 }, waitSeconds: 0.2 }
+  );
+  body = env.calls.find((c) => c.url === CREATE_URL).body;
+  assert.equal(body.budget.maxCostDollars, 5, "the $100 official maximum is accepted, clamped to the project cap");
+});
+
+test("agent: a reaped reservation is reconciled with the actual cost, not booked twice", async () => {
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 10 }, tavily: {} }, researchHandler());
+  const b = require(path.join(ROOT, "budget.js"));
+  const resId = b.reserve("exa", 1, { ttlMs: 150 });
+  assert.ok(b.attachRun("exa", resId, "run-rc"), "the run id is attached to the reservation");
+  await new Promise((r) => setTimeout(r, 300)); // outlive the 150ms window
+  const id2 = b.reserve("exa", 0.1); // the next locked write runs the reaper
+  let st = stateOf();
+  assert.equal(st.spend.exa, 1, "the reaped agent reservation was booked at its estimate");
+  assert.equal(st.spend.exaEstimated, 1, "and flagged as an estimate, not an invoice");
+  assert.equal(st.agentLedger?.[resId]?.status, "reaped-estimated", "the reaped entry stays reconcilable");
+  assert.equal(st.reservations?.[resId], undefined, "the pending record is gone");
+
+  const link = b.agentReservationFor("exa", "run-rc");
+  assert.equal(link.resId, resId, "the run id still resolves to its (reaped) reservation");
+  assert.ok(b.settleAgent("exa", resId, 0.4, { estimated: true }), "the actual cost reconciles the estimate");
+  st = stateOf();
+  assert.equal(st.spend.exa, 0.4, "the estimate was CORRECTED to the actual, not added to it");
+  assert.equal(st.spend.exaEstimated, 0.4, "the estimate subset tracks the corrected amount");
+  assert.equal(st.agentLedger[resId].status, "reconciled");
+  assert.equal(st.agentLedger[resId].actual, 0.4);
+  assert.equal(b.settleAgent("exa", resId, 0.4, { estimated: true }), false, "a duplicate settle is a no-op");
+  st = stateOf();
+  assert.equal(st.spend.exa, 0.4, "repeating the settle never moves the ledger");
+});
+
+test("agent: waiting on a finished run twice settles its cost exactly once", async () => {
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, (call) => {
+    if (call.url === CREATE_URL) return ok({ id: "r-dup", status: "queued" });
+    return ok({ id: "r-dup", status: "completed", output: { text: "done" }, costDollars: { total: 0.42 } });
+  });
+  await env.tools.dispatchTool("web_research", { query: "q", waitSeconds: 0.2 });
+  await env.tools.dispatchTool("web_research", { run_id: "r-dup", waitSeconds: 0.2 });
+  const st = stateOf();
+  assert.equal(st.spend.exa, 0.42, "one settled cost for the run, however often it is polled");
+  assert.equal(st.spend.exaRequests, 1, "the terminal settle is the only booked request");
+  assert.equal(Object.keys(st.reservations || {}).length, 0, "no pending reservation left");
+  const led = Object.values(st.agentLedger || {});
+  assert.equal(led.length, 1);
+  assert.equal(led[0].status, "settled", "the ledger records one final settle");
+});
+
+test("exa /contents: a text-only fetch reserves exactly one content type", async () => {
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, (call) =>
+    call.url === "https://api.exa.ai/contents" ? ok({ results: [{ title: "T", text: "hello" }] }) : ok({})
+  );
+  const { exaContents } = exaClient();
+  const out = await exaContents("https://a.example");
+  assert.equal(out.text, "hello");
+  const st = stateOf();
+  assert.equal(st.spend.exa, 0.001, "one page × one requested type (text)");
+  assert.equal(st.spend.exaEstimated, 0.001, "no costDollars reported → the estimate is booked");
 });

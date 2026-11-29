@@ -452,3 +452,202 @@ b.reserve("exa", 0.1);
   assert.equal(st2.spend.exa, 0, "nothing was reaped or booked");
   s.cleanup();
 });
+
+// ── D. Agent reservations across processes ────────────────────────
+
+test("agent: two processes settling the same run book the cost exactly once", async () => {
+  const s = freshState({ exa: { dailyBudgetUsd: 10 } });
+  const now = Date.now();
+  const myStart = Math.round((Date.now() - process.uptime() * 1000) / 1000) * 1000;
+  const st = s.read();
+  st.reservations = {
+    "res-agent": {
+      provider: "exa",
+      est: 1,
+      at: now,
+      pid: process.pid, // this parent process owns it: alive, in window
+      start: myStart,
+      instance: "test-token",
+      date: new Date(now).toISOString().slice(0, 10),
+      ttl: now + 3600e3,
+      runId: "run-7",
+    },
+  };
+  fs.writeFileSync(s.stateFile, JSON.stringify(st));
+  const SETTLE = `
+const b = require(process.argv[1]);
+b.settleAgent("exa", "res-agent", 0.42, { estimated: true });
+`;
+  const codes = await Promise.all([
+    runChild(SETTLE, [path.join(ROOT, "budget.js")], s.env),
+    runChild(SETTLE, [path.join(ROOT, "budget.js")], s.env),
+  ]);
+  assert.equal(codes.filter((c) => c === 0).length, 2, "both processes finish cleanly (one applies, one no-ops)");
+  let st2 = s.read();
+  assert.equal(st2.spend.exa, 0.42, "the actual cost is booked once, not once per process");
+  assert.equal(st2.spend.exaEstimated, 0.42, "the exa estimate-class subset carries it");
+  assert.equal(st2.agentLedger["res-agent"].status, "settled", "the ledger records one final settle");
+  assert.equal(st2.reservations["res-agent"], undefined, "no pending reservation left");
+  await runChild(SETTLE, [path.join(ROOT, "budget.js")], s.env);
+  st2 = s.read();
+  assert.equal(st2.spend.exa, 0.42, "a third cross-process settle is a no-op");
+  s.cleanup();
+});
+
+test("agent: owner crash → provisional reap → a new process recovers the link and reconciles the actual", async () => {
+  const s = freshState({ exa: { dailyBudgetUsd: 10 } });
+  const CREATE = `
+const b = require(process.argv[1]);
+const resId = b.reserve("exa", 1, { ttlMs: 500 });
+if (!b.attachRun("exa", resId, "run-crash")) process.exit(1);
+process.exit(0); // the MCP process dies mid-run, before the reservation lapses
+`;
+  assert.equal(await runChild(CREATE, [path.join(ROOT, "budget.js")], s.env), 0);
+  await new Promise((r) => setTimeout(r, 800)); // outlive the 500ms window; the owner is gone
+  const REAP = `
+const b = require(process.argv[1]);
+const id2 = b.reserve("exa", 0.1); // the next locked write runs the reaper
+b.settle("exa", id2, 0.05);
+`;
+  assert.equal(await runChild(REAP, [path.join(ROOT, "budget.js")], s.env), 0);
+  let st = s.read();
+  assert.equal(st.spend.exa, 1.05, "reaped estimate 1.0 + settled 0.05");
+  assert.equal(st.spend.exaEstimated, 1, "the reaped share is the only estimate so far");
+  const reaped = Object.values(st.agentLedger || {}).find((e) => e.runId === "run-crash");
+  assert.equal(reaped?.status, "reaped-estimated", "the reaped agent entry stays reconcilable");
+  const RECONCILE = `
+const b = require(process.argv[1]);
+const link = b.agentReservationFor("exa", "run-crash");
+if (!link || !link.resId) process.exit(1); // the link must survive the owner's crash
+if (!b.settleAgent("exa", link.resId, 0.42, { estimated: true })) process.exit(1);
+`;
+  assert.equal(
+    await runChild(RECONCILE, [path.join(ROOT, "budget.js")], s.env),
+    0,
+    "a NEW process found the link and reconciled the actual cost"
+  );
+  st = s.read();
+  assert.equal(st.spend.exa, 0.47, "1.05 − (1.0 − 0.42): the estimate was corrected, not re-added");
+  assert.equal(st.spend.exaEstimated, 0.42);
+  const led = Object.values(st.agentLedger || {}).find((e) => e.runId === "run-crash");
+  assert.equal(led.status, "reconciled");
+  assert.equal(led.actual, 0.42);
+  const DUP = `
+const b = require(process.argv[1]);
+const link = b.agentReservationFor("exa", "run-crash");
+if (!link || !link.resId) process.exit(1);
+b.settleAgent("exa", link.resId, 0.42, { estimated: true }); // already reconciled: no-op
+`;
+  assert.equal(await runChild(DUP, [path.join(ROOT, "budget.js")], s.env), 0);
+  st = s.read();
+  assert.equal(st.spend.exa, 0.47, "a duplicate reconcile never moves the ledger");
+  s.cleanup();
+});
+
+test("agent: a new process recovers the runId→reservation link of a run it did not create", async () => {
+  const s = freshState({ exa: { dailyBudgetUsd: 10 } });
+  const CREATE = `
+const b = require(process.argv[1]);
+const resId = b.reserve("exa", 0.3, { ttlMs: 3600e3 });
+if (!b.attachRun("exa", resId, "run-recover")) process.exit(1);
+process.exit(0); // the owner exits inside the 1h window
+`;
+  assert.equal(await runChild(CREATE, [path.join(ROOT, "budget.js")], s.env), 0);
+  const SETTLE = `
+const b = require(process.argv[1]);
+const link = b.agentReservationFor("exa", "run-recover");
+if (!link || !link.resId) process.exit(1);
+if (!b.settleAgent("exa", link.resId, 0.3, { estimated: true })) process.exit(1);
+`;
+  assert.equal(await runChild(SETTLE, [path.join(ROOT, "budget.js")], s.env), 0, "the second process found and settled the link");
+  const st = s.read();
+  assert.equal(st.spend.exa, 0.3, "the cost landed exactly once");
+  assert.equal(st.spend.exaEstimated, 0.3);
+  assert.equal(Object.keys(st.reservations || {}).length, 0, "no pending reservation left");
+  const led = Object.values(st.agentLedger || {});
+  assert.equal(led.length, 1);
+  assert.ok(
+    ["settled", "reconciled"].includes(led[0].status),
+    `direct settle (in window) or reap+reconcile (dead owner) — one amount either way, got ${led[0].status}`
+  );
+  s.cleanup();
+});
+
+test("agent: a run that outlives its short reservation window is reaped provisionally, then reconciled", async () => {
+  const s = freshState({ exa: { dailyBudgetUsd: 10, keys: ["e-x"] } });
+  s.env.WEB_ACCESS_AGENT_RES_TTL_MS = "500"; // a 500ms reservation window: the run outlives it
+  const CREATE_HOLD = `
+global.fetch = async () => ({
+  ok: true, status: 200,
+  json: async () => ({ id: "run-life", status: "queued" }),
+  text: async () => "{}",
+  headers: new Map(),
+});
+const ec = require(process.argv[1]);
+(async () => {
+  await ec.exaAgentCreate({ query: "q", effort: "low" });
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 900); // the run keeps working past the window
+  process.exit(0); // the MCP process exits mid-run
+})();
+`;
+  assert.equal(
+    await runChild(CREATE_HOLD, [path.join(ROOT, "exa-client.js")], s.env),
+    0,
+    "the run was created and its 500ms reservation attached to it"
+  );
+  const REAP = `
+const b = require(process.argv[1]);
+const id2 = b.reserve("exa", 0.1); // runs the reaper
+b.settle("exa", id2, 0.05);
+`;
+  assert.equal(await runChild(REAP, [path.join(ROOT, "budget.js")], s.env), 0);
+  let st = s.read();
+  assert.equal(st.spend.exa, 1.05, "reaped estimate 1.0 + settled 0.05");
+  assert.equal(st.agentLedger && Object.values(st.agentLedger).find((e) => e.runId === "run-life")?.status, "reaped-estimated");
+  // the restarted MCP process polls the run, it finished, and the cost arrives
+  const RECONCILE = `
+const b = require(process.argv[1]);
+const link = b.agentReservationFor("exa", "run-life");
+if (!link || !link.resId) process.exit(1);
+if (!b.settleAgent("exa", link.resId, 0.6, { estimated: true })) process.exit(1);
+`;
+  assert.equal(await runChild(RECONCILE, [path.join(ROOT, "budget.js")], s.env), 0);
+  st = s.read();
+  assert.equal(st.spend.exa, 0.65, "1.05 − (1.0 − 0.6): corrected to the actual, exactly once");
+  assert.equal(st.spend.exaEstimated, 0.6);
+  assert.equal(Object.values(st.agentLedger).find((e) => e.runId === "run-life").status, "reconciled");
+  s.cleanup();
+});
+
+test("agent: concurrent creates from several processes cannot break the daily budget", async () => {
+  const s = freshState({ exa: { dailyBudgetUsd: 1, keys: ["e-x"] } });
+  const CREATE = `
+global.fetch = async () => ({
+  ok: true, status: 200,
+  json: async () => ({ id: "run-c", status: "queued" }),
+  text: async () => "{}",
+  headers: new Map(),
+});
+const ec = require(process.argv[1]);
+(async () => {
+  try {
+    await ec.exaAgentCreate({ query: "q", effort: "low" });
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700); // hold the winner's reservation
+    process.exit(0);
+  } catch (e) {
+    process.exit(String(e && e.message || e).toLowerCase().includes("budget") ? 2 : 3);
+  }
+})();
+`;
+  const codes = await Promise.all(Array.from({ length: 3 }, () => runChild(CREATE, [path.join(ROOT, "exa-client.js")], s.env)));
+  assert.equal(codes.filter((c) => c === 0).length, 1, "exactly one create fit under the $1 budget");
+  assert.equal(codes.filter((c) => c === 2).length, 2, "the other two were refused at reservation time");
+  assert.equal(codes.filter((c) => c === 3).length, 0, "no unexpected failures");
+  const st = s.read();
+  assert.equal(st.spend.exa, 0, "a pending reservation is not spend yet");
+  const res = Object.values(st.reservations || {}).filter((r) => r.provider === "exa");
+  assert.equal(res.length, 1, "one effective reservation, never two per create");
+  assert.equal(res[0].est, 1);
+  assert.equal(res[0].runId, "run-c", "the winner's run id is persisted on the reservation");
+  s.cleanup();
+});
