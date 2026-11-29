@@ -12,7 +12,7 @@ const TAV = [{ title: "Tav Result", url: "https://tav.example/a", content: "tav"
 
 test("exa REST: native filters, category, type and highlights budget", async () => {
   env = setup({ exa: { keys: ["e-1"] } }, () => exaOk(EXA_ONE));
-  await env.tools.dispatchTool("web_search_exa", {
+  await env.tools.dispatchTool("web_search", {
     query: "q",
     site: "docs.python.org",
     recency: "week",
@@ -35,28 +35,21 @@ test("exa REST: native filters, category, type and highlights budget", async () 
 
 test("exa: legacy type 'neural' maps to 'auto'", async () => {
   env = setup({ exa: { keys: ["e-1"] } }, () => exaOk(EXA_ONE));
-  await env.tools.dispatchTool("web_search_exa", { query: "q", type: "neural" });
+  await env.tools.dispatchTool("web_search", { query: "q", type: "neural" });
   assert.equal(env.calls[0].body.type, "auto");
 });
 
 test("exa keyless: filters become query hints on the MCP endpoint", async () => {
   env = setup({}, () => exaOk(EXA_ONE));
-  await env.tools.dispatchTool("web_search_exa", { query: "q", site: "x.com", recency: "day" });
+  await env.tools.dispatchTool("web_search", { query: "q", site: "x.com", recency: "day" });
   const args = env.calls[0].body.params.arguments;
   assert.match(args.query, /^q site:x\.com after:\d{4}-\d{2}-\d{2}$/);
 });
 
-test("auto: with Exa keys, filtered queries stay on Exa (native filters)", async () => {
-  env = setup({ exa: { keys: ["e-1"] }, tavily: { keys: ["tvly-A"] } }, (c) =>
-    c.provider === "exa" ? exaOk(EXA_ONE) : tavilyOk(TAV)
-  );
-  await env.tools.dispatchTool("web_search", { query: "q", recency: "week" });
-  assert.equal(env.calls[0].provider, "exa");
-});
-
-test("tavily search asks for published dates; category news → topic news on fallback", async () => {
+test("tavily search asks for published dates; category news → topic news", async () => {
   env = setup({ tavily: { keys: ["tvly-A"] } }, (c) => (c.provider === "exa" ? fail(500) : tavilyOk(TAV)));
-  await env.tools.dispatchTool("web_search", { query: "q", category: "news" });
+  const out = await env.tools.dispatchTool("web_search", { query: "q", category: "news" });
+  assert.match(out, /Exa failed: /);
   const tav = env.calls.find((c) => c.provider === "tavily");
   assert.equal(tav.body.include_published_date, true);
   assert.equal(tav.body.topic, "news");
@@ -64,13 +57,13 @@ test("tavily search asks for published dates; category news → topic news on fa
 
 // ── Answers ──────────────────────────────────────────────────
 
-test("includeAnswer in both mode shows Tavily and Exa answers", async () => {
+test("includeAnswer shows Tavily and Exa answers", async () => {
   env = setup({ exa: { keys: ["e-1"] }, tavily: { keys: ["tvly-A"] } }, (c) => {
     if (c.url.endsWith("/answer")) return ok({ answer: "Exa says 42", citations: [{ title: "s", url: "https://src.example" }] });
     if (c.provider === "exa") return exaOk(EXA_ONE);
     return tavilyOk(TAV, { answer: "Tavily says 42" });
   });
-  const out = await env.tools.dispatchTool("web_search", { query: "q", provider: "both", includeAnswer: true });
+  const out = await env.tools.dispatchTool("web_search", { query: "q", includeAnswer: true });
   assert.match(out, /\*\*Answer \(Tavily\):\*\* Tavily says 42/);
   assert.match(out, /\*\*Answer \(Exa\):\*\* Exa says 42/);
   assert.match(out, /Sources: \[1\]\(https:\/\/src\.example\)/);
@@ -88,29 +81,11 @@ test("includeAnswer without any key adds a note instead of failing", async () =>
 test("maxCharsPerResult trims long snippets at a word boundary", async () => {
   const long = "word ".repeat(1000);
   env = setup({ tavily: { keys: ["tvly-A"] } }, () => tavilyOk([{ title: "T", url: "https://t.example", content: long }]));
-  const out = await env.tools.dispatchTool("web_search_tavily", { query: "q", maxCharsPerResult: 200 });
-  const snippet = out.split("\n\n").pop();
+  const out = await env.tools.dispatchTool("web_search", { query: "q", maxCharsPerResult: 200 });
+  const tavSection = out.split("## Tavily")[1].split("\n\n---\n\n")[0];
+  const snippet = tavSection.split("\n\n").pop();
   assert.ok(snippet.length <= 205, `snippet length ${snippet.length}`);
   assert.match(snippet, /word …$/);
-});
-
-test("rank fusion: shared hits first, then single-provider hits interleaved by rank", () => {
-  env = setup();
-  const { mergeResults } = require("../formatter.js");
-  const mk = (n, p) => Array.from({ length: n }, (_, i) => ({ title: `${p}${i}`, url: `https://${p}.example/${i}` }));
-  const exa = mk(10, "e");
-  const tav = mk(10, "t");
-  exa[9] = { title: "shared", url: "https://shared.example/x" };
-  tav[9] = { title: "shared", url: "https://shared.example/x" };
-  const merged = mergeResults([{ source: "exa", items: exa }, { source: "tavily", items: tav }], 20);
-  assert.equal(merged[0].title, "shared", "agreement between providers wins");
-  assert.deepEqual(merged[0].sources, ["exa", "tavily"]);
-  assert.deepEqual(
-    merged.slice(1, 5).map((m) => m.title),
-    ["e0", "t0", "e1", "t1"],
-    "then fair interleaving by rank"
-  );
-  assert.equal(merged.length, 19, "shared URL deduplicated");
 });
 
 // ── Cooldown semantics ───────────────────────────────────────
@@ -127,7 +102,7 @@ test("429 Retry-After lengthens the cooldown", async () => {
   env = setup({ tavily: { keys: ["tvly-A", "tvly-B"] } }, (c) =>
     c.url.endsWith("/usage") ? ok({}) : c.auth === "tvly-A" ? fail(429, "slow down", { "retry-after": "600" }) : tavilyOk(TAV)
   );
-  await env.tools.dispatchTool("web_search_tavily", { query: "q" });
+  await env.tools.dispatchTool("web_search", { query: "q" });
   const status = await env.tools.dispatchTool("web_access_status", {});
   assert.match(status, /cooling \(HTTP 429, (9|10) min left\)/);
 });
@@ -181,7 +156,7 @@ test("status shows Tavily credits per key and Exa spend; usage is cached", async
     }
     return exaOk(EXA_ONE);
   });
-  await env.tools.dispatchTool("web_search_exa", { query: "q" });
+  await env.tools.dispatchTool("web_search", { query: "q" });
   const s1 = await env.tools.dispatchTool("web_access_status", {});
   await env.tools.dispatchTool("web_access_status", {});
   assert.match(s1, /credits 150 \/ 1000 used/);

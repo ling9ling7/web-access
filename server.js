@@ -2,7 +2,6 @@
 const { TOOLS, dispatchTool } = require("./tools.js");
 const { loadKeys: loadExaKeys } = require("./exa-rotator.js");
 const { loadKeys: loadTavilyKeys } = require("./tavily-rotator.js");
-const { getDefaultProvider } = require("./config.js");
 
 {
   const exaN = loadExaKeys().length;
@@ -10,7 +9,7 @@ const { getDefaultProvider } = require("./config.js");
   console.error(
     `[web-access] Exa: ${exaN ? `${exaN} key(s)` : "keyless (anonymous)"} | ` +
       `Tavily: ${tavN ? `${tavN} key(s)` : "disabled (no API key)"} | ` +
-      `default provider: ${getDefaultProvider()}`
+      `mode: fixed 4 + 4`
   );
 }
 
@@ -21,8 +20,13 @@ let stdinEnded = false;
 
 // ── MCP message helpers ────────────────────────────────────────
 
+const { sanitizeLine } = require("./formatter.js");
+
+// Upstream snippets sometimes contain lone surrogates (mojibake from bad
+// page encodings). They would reach strict clients as U+DCxx escapes, so
+// replace them with U+FFFD in every string *before* JSON escaping.
 function sendMessage(msg) {
-  const line = JSON.stringify(msg);
+  const line = JSON.stringify(msg, (key, value) => (typeof value === "string" ? sanitizeLine(value) : value));
   process.stdout.write(line + "\n");
 }
 

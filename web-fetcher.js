@@ -14,7 +14,7 @@
 const http = require("http");
 const https = require("https");
 const zlib = require("zlib");
-const { assertPublicUrl, pinnedLookup, BlockedUrlError } = require("./url-guard");
+const { assertPublicUrl, pinnedLookup, BlockedUrlError, BogusDnsError } = require("./url-guard");
 const { htmlToMarkdown, htmlTitle } = require("./html-markdown");
 
 const DEFAULT_MAX_CHARS = 8000;
@@ -324,4 +324,5 @@ module.exports = {
   pinnedFetch,
   UnsupportedContentError,
   BlockedUrlError,
+  BogusDnsError,
 };

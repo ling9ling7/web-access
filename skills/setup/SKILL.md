@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Set up or check the web-access plugin — add/replace Exa or Tavily API keys, change the default search provider, or diagnose why web search fails. Use when the user runs /web-access:setup or asks to configure web search keys.
+description: Set up or check the web-access plugin — add/replace Exa or Tavily API keys, or diagnose why web search fails. Use when the user runs /web-access:setup or asks to configure web search keys.
 user-invocable: true
 allowed-tools:
   - Read
@@ -18,8 +18,7 @@ Help the user configure web-access. **Exa works without any key. Tavily needs at
 Call the `web_access_status` tool from the web-access MCP server. It shows:
 - how many Exa and Tavily keys are loaded and where they came from (plugin settings, config file or env)
 - which keys are cooling down after rate or credit limits (cooldowns persist in `web-access-state.json` next to the config file)
-- remaining Tavily credits per key and for the account, and Exa spend this session
-- the default provider and cache stats
+- remaining Tavily credits per key and for the account, Exa spend this session, and cache stats
 
 If keys are cooling down and the user wants them back early, they can delete the state file shown in the status output.
 
@@ -36,7 +35,6 @@ Tell the user to run this command themselves:
 It opens a dialog with these options:
 - **Tavily API keys**: one or more `tvly-...` keys, comma separated
 - **Exa API keys**: optional, comma separated. Leave it empty for keyless Exa.
-- **Default search provider**: `auto`, `exa`, `tavily` or `both`
 
 Key fields are marked sensitive. Claude Code stores them in the OS credential store, not in settings.json, and they never pass through this conversation. After saving, the user must **restart Claude Code** (or run `/mcp` and reconnect `web-access`).
 
@@ -50,7 +48,6 @@ Use this when the user prefers a file, for example to share settings with other 
 
 ```json
 {
-  "provider": "auto",
   "cacheTtlSeconds": 600,
   "exa":    { "keylessFallback": true, "keys": [] },
   "tavily": { "keys": ["tvly-..."] }
@@ -69,4 +66,4 @@ Only write keys into this file if the user typed them in their own terminal mess
 
 ## 4. Verify
 
-Run `web_access_status` again, then do one small `web_search` (and `web_search_tavily` if Tavily was configured) to confirm the setup works.
+Run `web_access_status` again, then do one small `web_search` to confirm the setup works.

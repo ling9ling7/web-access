@@ -10,12 +10,26 @@
  * Two layers: assertPublicUrl() checks the URL (and its DNS answers) before
  * every hop, and pinnedLookup() re-checks the address the socket actually
  * connects to, so a DNS-rebinding answer cannot slip through in between.
+ *
+ * Two tiers: truly internal targets (loopback, RFC 1918, CGNAT, link-local,
+ * localhost names) throw BlockedUrlError and must never be fetched or
+ * forwarded to a provider. Reserved/bogon targets (0.0.0.0, benchmarking,
+ * multicast...) throw BogusDnsError: direct fetch is refused but the caller
+ * may fall back to a provider, which resolves from its own network.
  */
 
 const dns = require("dns").promises;
 const net = require("net");
 
 class BlockedUrlError extends Error {}
+
+/**
+ * DNS resolves only to reserved/bogon addresses (0.0.0.0, benchmarking,
+ * multicast...). Direct fetch is impossible, but unlike truly internal
+ * targets this is safe to forward to a provider (Tavily/Exa resolve from
+ * their own network), so callers treat it as a fetch failure, not a block.
+ */
+class BogusDnsError extends BlockedUrlError {}
 
 const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".home.arpa"];
 
@@ -43,6 +57,12 @@ const PRIVATE_V4 = [
   "240.0.0.0/4", // reserved + broadcast
 ];
 
+// Subset of PRIVATE_V4 that could be *our* network: never fetch directly and
+// never forward to a provider. The rest (0/8, 192.0.0/24, benchmarking,
+// multicast, reserved) is merely unroutable: direct fetch is refused but a
+// provider fallback is allowed.
+const INTERNAL_V4 = ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"];
+
 function isPrivateIp(ip) {
   if (net.isIPv4(ip)) return PRIVATE_V4.some((c) => inV4(ip, c));
   if (net.isIPv6(ip)) {
@@ -59,9 +79,28 @@ function isPrivateIp(ip) {
   return false;
 }
 
+/** Truly internal addresses: loopback, RFC 1918, CGNAT, link-local, ULA. */
+function isInternalIp(ip) {
+  if (net.isIPv4(ip)) return INTERNAL_V4.some((c) => inV4(ip, c));
+  if (net.isIPv6(ip)) {
+    const v = ip.toLowerCase().replace(/^\[|\]$/g, "");
+    if (v === "::" || v === "::1") return true;
+    const mapped = v.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isInternalIp(mapped[1]);
+    const first = parseInt(v.split(":")[0] || "0", 16);
+    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    return false; // ff00::/8 multicast is bogon, not internal
+  }
+  return false;
+}
+
 /**
- * Throws BlockedUrlError if the URL is not http(s) or points at a private /
- * loopback / link-local address (directly or via DNS).
+ * Throws BlockedUrlError if the URL is not http(s) or points at an internal
+ * address (directly or via DNS). Throws BogusDnsError when it resolves only
+ * to reserved/bogon addresses (direct fetch impossible, provider fallback OK).
+ * Passes when at least one public record exists; the connect-time filter then
+ * picks a public address.
  */
 async function assertPublicUrl(rawUrl, { allowPrivate = false } = {}) {
   let u;
@@ -82,7 +121,8 @@ async function assertPublicUrl(rawUrl, { allowPrivate = false } = {}) {
     throw new BlockedUrlError(why);
   }
   if (net.isIP(host)) {
-    if (isPrivateIp(host)) throw new BlockedUrlError(why);
+    if (isInternalIp(host)) throw new BlockedUrlError(why);
+    if (isPrivateIp(host)) throw new BogusDnsError(`${why} — it is a reserved address (${host})`);
     return u;
   }
 
@@ -92,17 +132,18 @@ async function assertPublicUrl(rawUrl, { allowPrivate = false } = {}) {
   } catch (err) {
     throw new Error(`DNS lookup failed for ${host}: ${err.code || err.message}`);
   }
-  if (addrs.some((a) => isPrivateIp(a.address))) {
-    throw new BlockedUrlError(`${why} — it resolves to a private IP`);
-  }
-  return u;
+  if (addrs.some((a) => !isPrivateIp(a.address))) return u;
+  const priv = addrs.find((a) => isInternalIp(a.address));
+  if (priv) throw new BlockedUrlError(`${why} — it resolves to a private IP (${priv.address})`);
+  throw new BogusDnsError(`${why} — it resolves only to reserved addresses (${addrs.map((a) => a.address).join(", ")})`);
 }
 
 /**
- * A socket `lookup` function that refuses private addresses at connect time.
- * Used by the pinned transport: the IP that passes this check is exactly the
- * IP the socket connects to, which closes the DNS-rebinding window between
- * assertPublicUrl() and the actual connection.
+ * A socket `lookup` function that only ever connects to public addresses.
+ * Used by the pinned transport: non-public records are filtered out and the
+ * socket connects to a surviving address, which closes the DNS-rebinding
+ * window between assertPublicUrl() and the actual connection. Throws when no
+ * public record exists (possible rebinding: assertPublicUrl saw one before).
  */
 function pinnedLookup(allowPrivate) {
   const dnsCb = require("dns");
@@ -115,14 +156,15 @@ function pinnedLookup(allowPrivate) {
     dnsCb.lookup(hostname, { ...opts, all: true }, (err, addrs) => {
       if (err) return callback(err);
       if (!allowPrivate) {
-        const bad = addrs.find((a) => isPrivateIp(a.address));
-        if (bad) {
+        const pubs = addrs.filter((a) => !isPrivateIp(a.address));
+        if (!pubs.length) {
           return callback(
             new BlockedUrlError(
-              `refusing to fetch internal address ${hostname} — it resolves to private IP ${bad.address} (set fetch.allowPrivateNetwork to allow)`
+              `refusing to fetch internal address ${hostname} — no public DNS record (got: ${addrs.map((a) => a.address).join(", ")})`
             )
           );
         }
+        addrs = pubs;
       }
       if (opts.all) callback(null, addrs);
       else callback(null, addrs[0].address, addrs[0].family);
@@ -130,4 +172,4 @@ function pinnedLookup(allowPrivate) {
   };
 }
 
-module.exports = { assertPublicUrl, isPrivateIp, pinnedLookup, BlockedUrlError };
+module.exports = { assertPublicUrl, isPrivateIp, isInternalIp, pinnedLookup, BlockedUrlError, BogusDnsError };

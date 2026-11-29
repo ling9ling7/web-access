@@ -21,17 +21,17 @@ Work through these steps in order. Keep the tool calls lean: every search and pa
 
 ## 2. Search broadly in one call
 
-Call `web_search` once with all queries:
+Call `web_search` once per sub-question (each call returns 4 Exa + 4 Tavily results):
 
 ```json
-{ "queries": ["…", "…", "…"], "numResults": 5, "maxCharsPerResult": 400 }
+{ "query": "…", "maxCharsPerResult": 400 }
 ```
 
 - If the question is time-sensitive, add `recency` or `startDate`.
 - If one official source matters (docs, a standards body, a government site), run a separate search with `site`.
 - To skip low-value sources, use `excludeSite`, for example `["pinterest.com", "quora.com"]`.
 - For news or finance, add `category: "news"` or `category: "financial report"`.
-- When the stakes are high, or the first results are thin or contradictory, repeat with `provider: "both"`. Results tagged `via exa + tavily` were found by both providers, which is a good relevance signal.
+- When the stakes are high, or the first results are thin or contradictory, rephrase and search again. A URL appearing in both the Exa and Tavily sections is a good relevance signal.
 
 ## 3. Read the best sources
 

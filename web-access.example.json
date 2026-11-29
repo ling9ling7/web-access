@@ -1,5 +1,4 @@
 {
-  "provider": "auto",
   "cacheTtlSeconds": 600,
   "cachePersist": false,
   "exa": {

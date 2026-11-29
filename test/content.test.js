@@ -114,7 +114,7 @@ test("server: JSON-RPC compliance", async () => {
   assert.equal(res[0].result.serverInfo.name, "web-access");
   assert.deepEqual(res[1], { jsonrpc: "2.0", id: 2, result: {} });
   const names = res[2].result.tools.map((t) => t.name);
-  for (const n of ["web_search", "web_search_tavily", "web_extract_tavily", "web_get_contents", "web_access_status"]) {
+  for (const n of ["web_search", "web_extract_tavily", "web_get_contents", "web_access_status"]) {
     assert.ok(names.includes(n), n);
   }
   assert.equal(res[3].error.code, -32601);
@@ -125,4 +125,15 @@ test("server: tool errors are returned as isError results", async () => {
   const res = await rpc([{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "nope", arguments: {} } }]);
   assert.equal(res[0].result.isError, true);
   assert.match(res[0].result.content[0].text, /Unknown tool/);
+});
+
+test("server: lone surrogates from upstream are replaced before sending", () => {
+  env = setup();
+  const { sanitizeLine } = require("../formatter.js");
+  assert.equal(sanitizeLine('{"a":"x\udc80y\ud800z"}'), '{"a":"x�y�z"}');
+  assert.equal(sanitizeLine('{"a":"𝄞"}'), '{"a":"𝄞"}', "valid pairs untouched");
+  const bad = "bad " + String.fromCharCode(0xDC80) + " char";
+  const wire = JSON.stringify({ t: bad }, (k, v) => (typeof v === "string" ? sanitizeLine(v) : v));
+  assert.doesNotMatch(wire, /udc80/i, "no lone-surrogate escapes reach the wire");
+  JSON.parse(wire);
 });

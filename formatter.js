@@ -250,6 +250,14 @@ function recencyToDate(recency) {
   return days ? new Date(Date.now() - days * 86400000).toISOString() : null;
 }
 
+/**
+ * Replace lone UTF-16 surrogates (mojibake from bad page encodings in upstream
+ * snippets) with U+FFFD so they can't poison a JSON line for strict clients.
+ */
+function sanitizeLine(line) {
+  return line.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
+
 module.exports = {
   toList,
   isoDate,
@@ -266,4 +274,5 @@ module.exports = {
   snippetLimit,
   cleanDate,
   recencyToDate,
+  sanitizeLine,
 };

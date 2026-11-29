@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/providers.test.js test/content.test.js test/hardening.test.js test/features.test.js test/enhance.test.js"
+    "test": "node --test test/providers.test.js test/content.test.js test/hardening.test.js test/features.test.js test/enhance.test.js test/agent.test.js"
   },
   "engines": {
     "node": ">=18.17"

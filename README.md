@@ -6,7 +6,9 @@
 
 A zero-dependency local [MCP](https://modelcontextprotocol.io) server, packaged as a Claude Code plugin, that gives AI coding agents web access through **[Exa](https://exa.ai) and [Tavily](https://tavily.com)**:
 
-- **Web search**: one provider, automatic fallback, or both merged with rank fusion. Supports several queries per call, domain include/exclude, date ranges and categories, AI answers, compact snippets and a per-domain cap.
+> **Fork of [mahdyarief/web-access](https://github.com/mahdyarief/web-access), MIT-licensed.** This fork pins `web_search` to always return **4 results from Exa + 4 from Tavily** (two sections, no merging), and removes the `provider` / `numResults` / `queries` parameters plus the `web_search_exa` / `web_search_tavily` tools. Upstream docs below that mention provider modes do not apply.
+
+- **Web search**: always Exa + Tavily in parallel, 4 results from each. Supports domain include/exclude, date ranges and categories, AI answers and compact snippets.
 - **API key rotation** for both providers, with persistent cooldowns for exhausted, rate-limited or invalid keys, plus optional **daily budgets**
 - **Reading the web as Markdown**: links, tables and code blocks are kept. You can `find` the relevant part of a long page, read several URLs at once, and fall back to Tavily Extract or Exa for PDFs and JS-rendered pages. Tavily Map/Crawl cover whole sites.
 - **Safe by default**: internal and private network addresses are refused, including against DNS rebinding. Downloads are size-capped and no telemetry is sent.
@@ -16,9 +18,8 @@ It works out of the box, because Exa is used **keyless** when no key is configur
 
 | | No keys | + Exa key(s) | + Tavily key(s) |
 |---|---|---|---|
-| Web search | ✅ Exa (anonymous) | ✅ Exa REST: native filters, `category`, `type` | ✅ Tavily search: news/finance topics |
-| Fallback between providers | — | — | ✅ |
-| `provider: "both"` (merged) | Exa only | Exa only | ✅ Exa + Tavily |
+| Web search | ✅ Exa 4 results (anonymous) | ✅ Exa REST: native filters, `category`, `type` | ✅ + Tavily 4 results: news/finance topics |
+| One side failing | — | Exa only + note if Tavily missing | ✅ other side returned + note |
 | AI answer (`includeAnswer`) | — | ✅ Exa `/answer` | ✅ Tavily answer |
 | `web_get_contents` | ✅ HTML → Markdown | ✅ plus PDFs and JS pages (Exa contents) | ✅ plus PDFs and JS pages (Tavily Extract) |
 | `web_extract_tavily`, `web_map`, `web_crawl` | — | — | ✅ |
@@ -69,7 +70,7 @@ During install, Claude Code asks for the plugin options. **All of them are optio
 |---|---|---|
 | **Tavily API keys** | `tavily_api_keys` | `tvly-...` keys, comma separated, rotated automatically. |
 | **Exa API keys** | `exa_api_keys` | Comma separated. Leave empty to use Exa keyless. |
-| **Default search provider** | `search_provider` | `auto` (default), `exa`, `tavily` or `both`. |
+| **Default search provider** | `search_provider` | Ignored in this fork (search is always 4 + 4). |
 
 The key fields are marked *sensitive*. Claude Code stores them in your OS credential store, not in `settings.json`, and they never pass through the chat. To change them later, run `/plugin configure web-access@mahdyarief` and then restart Claude Code (or reconnect `web-access` in `/mcp`).
 
@@ -78,7 +79,7 @@ From a shell (for scripts or CI):
 ```bash
 claude plugin marketplace add mahdyarief/web-access
 claude plugin install web-access@mahdyarief
-echo '{"tavily_api_keys":"tvly-aaa,tvly-bbb","search_provider":"auto"}' \
+echo '{"tavily_api_keys":"tvly-aaa,tvly-bbb"}' \
   | claude plugin configure web-access@mahdyarief --values-stdin
 ```
 
@@ -126,7 +127,7 @@ After installing, just ask Claude:
 - *"Which pages does docs.tavily.com have about the API?"* → `web_map`
 - *"Read all the API reference pages of this docs site"* → `web_crawl` with `selectPaths`
 - *"Find popular MCP server repos written in TypeScript and show me the best one's README"* → `github_search`, then `github_read`
-- *"Research Bun vs Deno, give me a short answer and cite sources"* → `web_search` with `queries: [...]`, `provider: "both"` and `includeAnswer: true`
+- *"Research Bun vs Deno, give me a short answer and cite sources"* → `web_search` with `includeAnswer: true`
 - `/web-access:research Is Bun production-ready in 2026?` → the full research workflow, with citations
 
 To check the setup, run `/web-access:setup` or ask *"run web_access_status"*:
@@ -135,7 +136,6 @@ To check the setup, run `/web-access:setup` or ask *"run web_access_status"*:
 ## web-access status
 
 **Config file:** `~/.openclaude/web-access.json`
-**Default provider:** auto
 
 **Exa:** 2 key(s) from env / plugin settings · REST API · keyless fallback on
   - `3f2a91c0…7d1e` — ready
@@ -152,7 +152,7 @@ To check the setup, run `/web-access:setup` or ask *"run web_access_status"*:
 **Cache:** 5 entries, TTL 600s, 3 hit(s) / 5 miss(es), 1 duplicate in-flight call(s) shared
 ```
 
-Example `web_search` result with `provider: "both"` and `includeAnswer: true`:
+Example `web_search` result with `includeAnswer: true`:
 
 ```markdown
 **Answer (Tavily):** The Model Context Protocol (MCP) is an open standard …
@@ -161,10 +161,24 @@ Example `web_search` result with `provider: "both"` and `includeAnswer: true`:
 
 ---
 
+## Exa
+
 ### [What is the Model Context Protocol (MCP)?](https://modelcontextprotocol.io/docs/getting-started/intro)
-_2025-11-25 · via exa + tavily_
+_2025-11-25_
 
 MCP (Model Context Protocol) is an open-source standard for connecting AI applications to external …
+
+… 3 more Exa results …
+
+---
+
+## Tavily
+
+### [What is the Model Context Protocol (MCP)?](https://modelcontextprotocol.io/docs/getting-started/intro)
+
+MCP (Model Context Protocol) is an open-source standard for connecting AI applications to external …
+
+… 3 more Tavily results …
 ```
 
 ## Tools reference
@@ -173,53 +187,42 @@ Every tool returns Markdown text. If a tool fails, the result is marked `isError
 
 ### `web_search`
 
-Searches the web with the configured provider strategy.
+Always queries Exa and Tavily in parallel and returns 4 results from each, in `## Exa` and `## Tavily` sections. If one provider fails, the other's results are returned with a note.
 
 | Parameter | Type | Default | Notes |
 |---|---|---|---|
-| `query` | string | `query` or `queries` | Be specific: include product names, versions or error text. |
-| `queries` | string[] | | Up to 5 queries run in parallel and merged with rank fusion. Each result is labelled with the queries that found it (`query 1, 3`). Use it to research a topic from several angles in one call. |
-| `numResults` | number | `5` | 1–10 per query. In `both` mode, up to 2× after deduplication. |
+| `query` | string | **required** | Be specific: include product names, versions or error text. |
 | `site` | string | | Limits results to these domains, e.g. `docs.python.org` or `a.com,b.org`. |
 | `excludeSite` | string[] | | Domains to leave out, e.g. `["pinterest.com"]`. |
 | `recency` | `day` \| `week` \| `month` \| `year` | | Only results published in that period. |
 | `startDate` / `endDate` | `YYYY-MM-DD` | | Explicit date range. `startDate` overrides `recency`. |
-| `category` | `news` \| `publication` \| `company` \| `personal site` \| `financial report` \| `people` | | Exa category. Mapped to a Tavily topic on fallback (`news` → news, `financial report` → finance). With `company`/`people`, Exa ignores the site and date filters. |
-| `provider` | `auto` \| `exa` \| `tavily` \| `both` | config, else `auto` | See [provider modes](#provider-modes). |
-| `includeAnswer` | boolean | `false` | Adds an AI answer: the Tavily answer and/or Exa `/answer` (each needs a key). `both` shows both answers for cross-checking. With several queries, each answer is labelled with its query. |
+| `category` | `news` \| `publication` \| `company` \| `personal site` \| `financial report` \| `people` | | Exa category. Mapped to a Tavily topic (`news` → news, `financial report` → finance). With `company`/`people`, Exa ignores the site and date filters. |
+| `type` | `auto` \| `lite` \| `deep` | `auto` | Exa search type: `lite` is fastest, `deep` is the most thorough (needs an Exa key). |
+| `searchDepth` | `basic` \| `advanced` | `basic` | Tavily depth: `advanced` gives better relevance and costs 2 credits. |
+| `topic` | `general` \| `news` \| `finance` | `general` | Tavily topic. |
+| `includeAnswer` | boolean | `false` | Adds AI answers: the Tavily answer and/or Exa `/answer` (each needs a key). |
 | `maxCharsPerResult` | number | `1200` | Snippet length per result (100–10000). |
-| `maxPerDomain` | number | `3` | At most this many results from one domain, so one site can't fill the list. `0` = unlimited. Not applied when `site` is set. |
+| `maxPerDomain` | number | `0` | At most this many results from one domain per section. `0` = unlimited. Not applied when `site` is set. |
 | `livecrawl` | `always` \| `fallback` \| `never` | `fallback` | Exa freshness (`always` = fetch live, which also skips the cache). |
 | `fresh` | boolean | `false` | Skips the result cache. |
 
-### `web_search_exa`
+### `web_research`
 
-Exa only. Without a key it uses Exa's anonymous MCP endpoint. With keys it uses the REST API with native filters and key rotation.
-
-| Parameter | Type | Default | Notes |
-|---|---|---|---|
-| `query` | string | **required** | |
-| `numResults` | number | `5` | 1–10 |
-| `site`, `excludeSite`, `recency`, `startDate`, `endDate`, `category`, `maxPerDomain` | | | As in `web_search`. Filters are native with a key, and added to the query text as hints (`site:`, `-site:`, `after:`, `before:`) when keyless. |
-| `type` | `auto` \| `lite` \| `deep` | `auto` | `lite` is fastest, `deep` is the most thorough (needs a key). The legacy values `neural`/`keyword` are treated as `auto`. |
-| `maxCharsPerResult` | number | `1200` | Sent to Exa as the highlights budget, so snippets are compact at the source. |
-| `livecrawl` | `always` \| `fallback` \| `never` | `fallback` | Mapped to Exa `maxAgeHours` (`0` / default / `-1`). |
-| `fresh` | boolean | `false` | |
-
-### `web_search_tavily`
-
-Tavily only. **Requires a Tavily key.**
+Deep multi-step research via Exa Agent. Describe what you want; it searches dozens of angles, reads sources and returns a grounded report. **Requires an Exa key** (no keyless mode). Each run costs real money (see status for spend).
 
 | Parameter | Type | Default | Notes |
 |---|---|---|---|
-| `query` | string | **required** | |
-| `numResults` | number | `5` | 1–20 |
-| `site`, `excludeSite`, `recency`, `startDate`, `endDate`, `maxPerDomain` | | | Sent as Tavily `include_domains`, `exclude_domains`, `time_range` and `start_date`/`end_date`. |
-| `topic` | `general` \| `news` \| `finance` | `general` | |
-| `searchDepth` | `basic` \| `advanced` | `basic` | `advanced` gives better relevance and costs 2 credits. |
-| `includeAnswer` | boolean | `false` | Adds a short AI answer. |
-| `maxCharsPerResult` | number | `1200` | |
-| `fresh` | boolean | `false` | |
+| `query` | string | `query` or `run_id` | Research question. Omit when resuming. |
+| `run_id` | string | | Resume/collect a run started earlier. |
+| `effort` | `minimal` … `ultra`, `auto` | `low` | Higher = deeper + pricier. |
+| `systemPrompt` | string | | Source preferences, dedupe rules, output style. |
+| `outputSchema` | object | | JSON Schema for validated structured output. |
+| `budget` | object | | Caps, e.g. `{ maxCostDollars: 1 }`. Exa requires `maxCostDollars >= 1`. |
+| `dataSources` | object[] | | Exa Connect providers, e.g. `[{ provider: "..." }]`. |
+| `previousRunId` | string | | Continue a completed run ("find 10 more"). |
+| `waitSeconds` | number | `55` | Inline wait before returning `run_id` (max 300). |
+
+Long runs return a `run_id`: call again with it to collect the result. Results are never cached. Spend counts toward the Exa session total and daily budget.
 
 ### `web_get_contents`
 
@@ -305,7 +308,7 @@ Private repositories need `GITHUB_TOKEN` or `gh auth login`. Binary files are no
 ### `web_access_status`
 
 No parameters. Shows:
-- the config file and the default provider
+- the config file in use
 - key counts and where they came from, with masked keys and their cooldown state
 - **remaining Tavily credits** per key and for the account (from Tavily's `/usage` endpoint, cached for 10 minutes)
 - **Exa spend this session** (summed from Exa's `costDollars`)
@@ -316,18 +319,9 @@ Full keys are never shown.
 
 ## How it works
 
-### Provider modes
+### Fixed 4 + 4 search
 
-| Mode | Behaviour | Best for |
-|---|---|---|
-| `auto` | Exa first, Tavily on error. **Exception:** when Exa has no key and the query uses site or date filters, Tavily goes first, because keyless Exa can only receive those filters as query hints. | Everyday use |
-| `exa` | Exa only. | Saving Tavily credits |
-| `tavily` | Tavily, with Exa on error. Without a Tavily key it uses Exa directly and adds a note. | News, recent events |
-| `both` | Exa and Tavily run in parallel. Results are merged with **Reciprocal Rank Fusion** and deduplicated by normalized URL (ignoring `www.`, trailing `/` and `utm_*`). | Research, thin results, cross-checking |
-
-How the `both` ranking works: each result scores Σ 1/(60 + rank) over the providers that returned it. Hits found by **both** providers therefore rank first and are tagged `via exa + tavily`. Single-provider hits follow, interleaved fairly by rank. If one provider fails, you still get the other's results plus a note.
-
-With **several `queries`**, each query runs with the same strategy in parallel, and the result lists are fused the same way: results found by several queries rank higher. After merging, `maxPerDomain` (default 3) keeps one site from filling the list, and a note says how many results it hid.
+Every `web_search` call queries Exa and Tavily in parallel and returns the top 4 results from each, rendered as `## Exa` and `## Tavily` sections. There are no provider modes: results are not merged or deduplicated across providers, so a URL found by both appears in both sections. If one provider fails (or Tavily has no key), the other side is returned with a note; only when both fail does the call error.
 
 ### Exa: REST vs keyless
 
@@ -378,7 +372,6 @@ The default path is `~/.openclaude/web-access.json`. Override it with `WEB_ACCES
 
 ```json
 {
-  "provider": "auto",
   "cacheTtlSeconds": 600,
   "cachePersist": false,
   "exa": {
@@ -402,7 +395,6 @@ The default path is `~/.openclaude/web-access.json`. Override it with `WEB_ACCES
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `provider` | `auto` | Default mode for `web_search`. `WEB_SEARCH_PROVIDER` or the plugin option overrides it. Invalid values fall back to `auto`. |
 | `cacheTtlSeconds` | `600` | Cache lifetime. `0` disables the cache. |
 | `cachePersist` | `false` | Saves results to `web-access-cache.json` next to the config file and reuses them across sessions. |
 | `exa.keys` | `[]` | Exa API keys. With none, Exa runs keyless. |
@@ -431,7 +423,7 @@ These settings cap what an agent can spend per UTC day:
 ```
 
 - **How spend is counted**: from what the APIs report, so it is exact. Tavily returns `usage.credits` on every call, and Exa returns `costDollars`. It is stored in the state file, so all sessions share it.
-- **When the budget is reached**: calls to that provider are refused until 00:00 UTC. `web_search` then falls back to the other provider.
+- **When the budget is reached**: calls to that provider are refused until 00:00 UTC. `web_search` still returns the other provider's 4 results with a note.
 - **Checking it**: `web_access_status` shows today's spend next to the budget.
 - **Default**: no budget, which means no limit.
 
@@ -441,7 +433,7 @@ These settings cap what an agent can spend per UTC day:
 |---|---|
 | `TAVILY_API_KEYS` / `TAVILY_API_KEY` | Tavily keys (comma separated). |
 | `EXA_API_KEYS` / `EXA_API_KEY` | Exa keys (comma separated). |
-| `WEB_SEARCH_PROVIDER` | Default provider (`auto`, `exa`, `tavily`, `both`). |
+| `WEB_SEARCH_PROVIDER` | Ignored in this fork. |
 | `WEB_ACCESS_CONFIG` | Path to the config file. |
 | `WEB_ACCESS_STATE_FILE` | Path to the state file (cooldowns, daily spend), or `off`. |
 | `WEB_ACCESS_CACHE_FILE` | Path to the persistent cache file (when `cachePersist` is on). |
@@ -480,12 +472,10 @@ These are still supported for existing setups:
 
 | Action | Exa | Tavily |
 |---|---|---|
-| `web_search` in `auto` / `exa` | 1 search (free when keyless) | only used as a fallback |
-| `web_search` in `both` | 1 search | 1 search |
+| `web_search` (always 4 + 4) | 1 search (free when keyless) | 1 search (`basic` 1 credit, `advanced` 2 credits) |
+| `web_research` | per run, varies by effort (a minimal run ≈ $0.01) | none |
 | `includeAnswer` | +1 `/answer` call (with a key) | answer included in the search |
-| `web_search_tavily` | none | `basic` 1 credit, `advanced` 2 credits |
 | `web_get_contents` | only as a fallback without Tavily: Exa `/contents` | only used as a fallback: 1 credit per 5 pages |
-| `web_search` with `queries` | one search per query | one search per query (if used) |
 | `web_extract_tavily` | none | 1 credit per 5 URLs (basic), 2 per 5 (advanced); failed URLs are free |
 | `web_map` | none | 1 credit per 10 pages (2 with `instructions`) |
 | `web_crawl` | none | map plus extract, e.g. 10 pages basic ≈ 3 credits |
@@ -507,7 +497,7 @@ Credit numbers come from Tavily's credits documentation at the time of writing, 
   - `.local` / `.internal` hosts
   - hostnames that resolve to any of these, checked again on every redirect
 
-  The address is also checked when the socket connects (a pinned DNS lookup), so a DNS-rebinding answer cannot slip in between the check and the connection. Internal URLs are never forwarded to Tavily or Exa.
+  The address is also checked when the socket connects (a pinned DNS lookup), so a DNS-rebinding answer cannot slip in between the check and the connection. Internal URLs are never forwarded to Tavily or Exa. Domains that resolve only to reserved addresses (`0.0.0.0`, benchmarking, multicast) refuse the direct fetch but still try Tavily/Exa, which resolve from their own network.
 - **Resource limits**: direct downloads stop at 25 MB (`fetch.maxBytes`).
 - **Config file**: `~/.openclaude/web-access.json` is plain text. Keep it private and never commit it. This repo's `.gitignore` excludes it, the state file and the legacy key files.
 - **Leaked key**: if a key ever ends up in a chat, log or commit, rotate it in the provider's dashboard.
@@ -519,16 +509,16 @@ Credit numbers come from Tavily's credits documentation at the time of writing, 
 | `web-access` is missing from `/mcp`, or shows as failed | Node.js isn't on `PATH` or is older than 18.17. Run `node -v`, install a newer Node, and restart Claude Code. |
 | `No Tavily API keys configured` | Tavily is optional. Use `web_search` (Exa works keyless), or add keys with `/plugin configure web-access@mahdyarief`. |
 | You set keys but `web_access_status` still shows none | Restart Claude Code after `/plugin configure`, because plugin options are passed when the server starts. Also check that Tavily keys start with `tvly-`. |
-| `All Tavily keys are cooling down` | Every key hit a rate or credit limit. Check `web_access_status` for the time left and the remaining credits, switch provider meanwhile, or add a key. To clear cooldowns early, delete the state file. |
-| `Exa error 429` with keyless Exa | You hit the anonymous rate limit. Add an Exa key, or configure Tavily so `auto` can fall back. |
+| `All Tavily keys are cooling down` | Every key hit a rate or credit limit. Check `web_access_status` for the time left and the remaining credits, or add a key. Exa results are still returned meanwhile. To clear cooldowns early, delete the state file. |
+| `Exa error 429` with keyless Exa | You hit the anonymous rate limit. Add an Exa key (Tavily results are still returned meanwhile). |
 | `Exa error 403` with keyless Exa | Keyless Exa requires a direct IPv4 connection. It is refused over IPv6 or proxies. Add an Exa key. |
 | `refusing to fetch internal address …` | This is the SSRF protection. To read local or intranet docs, set `"fetch": {"allowPrivateNetwork": true}`. |
 | `request timed out` | Slow network or provider. Retry, or raise `timeoutMs`. |
 | `PDF documents are not supported by the direct fetcher` | Add a Tavily or Exa key. PDFs are then extracted automatically. |
 | A page returns almost no text | The page is probably JS-rendered. With a Tavily or Exa key this is retried automatically. Otherwise, find another source. |
-| `Daily Tavily budget reached` / `Daily Exa budget reached` | Your [daily budget](#daily-budgets) is used up. It resets at 00:00 UTC. Raise the budget, or let `web_search` use the other provider meanwhile. |
+| `Daily Tavily budget reached` / `Daily Exa budget reached` | Your [daily budget](#daily-budgets) is used up. It resets at 00:00 UTC. The other provider's results are still returned meanwhile. |
 | `daily_cap_reached` with `tavily.keyless` | Tavily's keyless mode has a small per-IP daily cap. Add a Tavily key. |
-| Some results are missing from one site | `maxPerDomain` (default 3) hides extra results from the same domain, and the result says how many. Pass `maxPerDomain: 0` or use `site`. |
+| Some results are missing from one site | You passed `maxPerDomain`, which hides extra results from the same domain (the result says how many). Drop it or use `site`. |
 | `Tavily error 403` on map/crawl | Tavily does not support that URL. Use `web_get_contents` on individual pages. |
 | `GitHub API requires authentication` | Code search always needs auth. Run `gh auth login`, or set `GITHUB_TOKEN`. |
 | Results look stale | Pass `fresh: true`, or set `cacheTtlSeconds` to `0`. |
@@ -555,7 +545,7 @@ Your config, state and cache files (`~/.openclaude/web-access*.json`) are left u
 
 ```
 .claude-plugin/
-  plugin.json         plugin manifest + userConfig (keys, provider)
+  plugin.json         plugin manifest + userConfig (keys)
   marketplace.json    "mahdyarief" marketplace listing this plugin
   icon.png
 .github/workflows/    CI: tests on Node 18/20/22 × Linux/Windows, manifest checks
@@ -565,7 +555,7 @@ skills/
   research/           /web-access:research (multi-step research with citations)
   setup/              /web-access:setup
 server.js             stdio JSON-RPC / MCP entry point
-tools.js              tool schemas + annotations, routing, multi-query, answers, status
+tools.js              tool schemas + annotations, fixed 4 + 4 search, answers, status
 config.js             config file + env helpers (hot reload)
 exa-client.js         Exa REST (keyed) + MCP (keyless) client, /answer, /contents, spend
 exa-rotator.js        Exa key loading + round-robin

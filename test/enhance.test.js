@@ -120,36 +120,19 @@ test("web_get_contents: Exa /contents reads a PDF when only an Exa key exists", 
   assert.deepEqual(env.calls.at(-1).body, { urls: ["https://site.example/doc.pdf"], text: true });
 });
 
-// ── Search: several queries, domain cap, filters ─────────────
+// ── Search: domain cap, filters ─────────────
 
-test("web_search: several queries run in parallel, merged and labelled", async () => {
-  env = setup({}, (call) => {
-    const q = call.body.params.arguments.query;
-    return exaOk(
-      exaText(
-        q === "alpha"
-          ? [{ title: "Shared", url: "https://shared.example/x" }, { title: "A only", url: "https://a.example/1" }]
-          : [{ title: "B only", url: "https://b.example/1" }, { title: "Shared", url: "https://shared.example/x" }]
-      )
-    );
-  });
-  const out = await env.tools.dispatchTool("web_search", { queries: ["alpha", "beta"] });
-  assert.match(out, /_2 queries: 1\. “alpha” · 2\. “beta”_/);
-  assert.equal((out.match(/\[Shared\]/g) || []).length, 1, "deduplicated");
-  assert.match(out, /### \[Shared\]\(https:\/\/shared\.example\/x\)\n_query 1, 2_/);
-  assert.equal(env.calls.length, 2);
-});
-
-test("maxPerDomain caps results from one domain (not with site)", async () => {
-  const many = Array.from({ length: 5 }, (_, i) => ({ title: `R${i}`, url: `https://same.example/${i}`, content: "c" }));
+test("maxPerDomain caps results from one domain (not with site; default unlimited)", async () => {
+  const many = Array.from({ length: 4 }, (_, i) => ({ title: `R${i}`, url: `https://same.example/${i}`, content: "c" }));
   env = setup({ tavily: { keys: ["tvly-A"] } }, () => tavilyOk(many));
-  const out = await env.tools.dispatchTool("web_search_tavily", { query: "q" });
-  assert.equal((out.match(/^### /gm) || []).length, 3);
-  assert.match(out, /2 more result\(s\) from already-listed domains hidden/);
-  const withSite = await env.tools.dispatchTool("web_search_tavily", { query: "q", site: "same.example" });
-  assert.equal((withSite.match(/^### /gm) || []).length, 5);
-  const unlimited = await env.tools.dispatchTool("web_search_tavily", { query: "q2", maxPerDomain: 0 });
-  assert.equal((unlimited.match(/^### /gm) || []).length, 5);
+  const tavSection = (out) => out.split("## Tavily")[1];
+  const out = await env.tools.dispatchTool("web_search", { query: "q", maxPerDomain: 3 });
+  assert.equal((tavSection(out).match(/^### /gm) || []).length, 3);
+  assert.match(out, /1 more result\(s\) from already-listed domains hidden/);
+  const withSite = await env.tools.dispatchTool("web_search", { query: "q", site: "same.example", maxPerDomain: 3 });
+  assert.equal((tavSection(withSite).match(/^### /gm) || []).length, 4);
+  const unlimited = await env.tools.dispatchTool("web_search", { query: "q2" });
+  assert.equal((tavSection(unlimited).match(/^### /gm) || []).length, 4);
 });
 
 test("filters: excludeSite and date range reach Exa REST and Tavily natively", async () => {
@@ -157,22 +140,24 @@ test("filters: excludeSite and date range reach Exa REST and Tavily natively", a
     c.provider === "exa" ? exaOk(exaText([{ title: "E", url: "https://e.example" }])) : tavilyOk([])
   );
   const f = { excludeSite: ["pinterest.com"], startDate: "2025-01-01", endDate: "2025-03-31", recency: "week" };
-  await env.tools.dispatchTool("web_search_exa", { query: "q", ...f });
-  const exa = env.calls[0].body;
+  await env.tools.dispatchTool("web_search", { query: "q", ...f, site: "a.com, b.com" });
+  const exa = env.calls.find((c) => c.provider === "exa").body;
   assert.deepEqual(exa.excludeDomains, ["pinterest.com"]);
   assert.equal(exa.startPublishedDate, "2025-01-01T00:00:00.000Z", "startDate wins over recency");
   assert.equal(exa.endPublishedDate, "2025-03-31T23:59:59.999Z");
 
-  await env.tools.dispatchTool("web_search_tavily", { query: "q", ...f, site: "a.com, b.com" });
-  const tav = env.calls[1].body;
+  const tav = env.calls.find((c) => c.provider === "tavily").body;
   assert.deepEqual(tav.include_domains, ["a.com", "b.com"]);
   assert.deepEqual(tav.exclude_domains, ["pinterest.com"]);
   assert.equal(tav.start_date, "2025-01-01");
   assert.equal(tav.end_date, "2025-03-31");
   assert.equal(tav.time_range, undefined);
   assert.equal(tav.include_usage, true);
+});
 
-  await assert.rejects(env.tools.dispatchTool("web_search_exa", { query: "q", startDate: "01/02/2025" }), /YYYY-MM-DD/);
+test("filters: invalid startDate is rejected", async () => {
+  env = setup({ exa: { keys: ["e-1"] } }, (c) => exaOk(exaText([{ title: "E", url: "https://e.example" }])));
+  await assert.rejects(env.tools.dispatchTool("web_search", { query: "q", startDate: "01/02/2025" }), /YYYY-MM-DD/);
 });
 
 // ── Cache: in-flight sharing and persistence ─────────────────
@@ -209,16 +194,16 @@ test("cachePersist: results survive a restart via web-access-cache.json", async 
 
 // ── Budgets and usage ────────────────────────────────────────
 
-test("Tavily daily credit budget: reported credits are counted, then refused (auto falls back to Exa)", async () => {
+test("Tavily daily credit budget: reported credits are counted, then that side degrades with a note", async () => {
   env = setup({ tavily: { keys: ["tvly-A"], dailyCreditBudget: 2 } }, (c) => {
     if (c.provider === "tavily") return tavilyOk([{ title: "T", url: "https://t.example", content: "t" }], { usage: { credits: 1 } });
     return exaOk(exaText([{ title: "Exa fallback", url: "https://e.example" }]));
   });
-  await env.tools.dispatchTool("web_search_tavily", { query: "one" });
-  await env.tools.dispatchTool("web_search_tavily", { query: "two" });
-  await assert.rejects(env.tools.dispatchTool("web_search_tavily", { query: "three" }), /Daily Tavily budget reached \(2 \/ 2/);
-  const out = await env.tools.dispatchTool("web_search", { query: "four", provider: "tavily" });
+  await env.tools.dispatchTool("web_search", { query: "one" });
+  await env.tools.dispatchTool("web_search", { query: "two" });
+  const out = await env.tools.dispatchTool("web_search", { query: "three" });
   assert.match(out, /Exa fallback/);
+  assert.match(out, /Daily Tavily budget reached \(2 \/ 2/);
   const status = await env.tools.dispatchTool("web_access_status", {});
   assert.match(status, /today \(UTC\): 2 credits over 2 request\(s\) · budget 2 credits/);
   const state = JSON.parse(fs.readFileSync(path.join(path.dirname(env.cfgFile), "web-access-state.json"), "utf8"));
@@ -227,17 +212,18 @@ test("Tavily daily credit budget: reported credits are counted, then refused (au
 
 test("Exa daily USD budget uses costDollars", async () => {
   env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 0.01 } }, () => exaOk(exaText([{ title: "E", url: "https://e.example" }])));
-  await env.tools.dispatchTool("web_search_exa", { query: "a" }); // 0.005
-  await env.tools.dispatchTool("web_search_exa", { query: "b" }); // 0.010
-  await assert.rejects(env.tools.dispatchTool("web_search_exa", { query: "c" }), /Daily Exa budget reached/);
+  await env.tools.dispatchTool("web_search", { query: "a" }); // 0.005
+  await env.tools.dispatchTool("web_search", { query: "b" }); // 0.010
+  await assert.rejects(env.tools.dispatchTool("web_search", { query: "c" }), /Daily Exa budget reached/);
 });
 
 test("Tavily keyless mode is opt-in and only for search/extract", async () => {
   env = setup({ tavily: { keyless: true } }, () => tavilyOk([{ title: "K", url: "https://k.example", content: "k" }]));
-  const out = await env.tools.dispatchTool("web_search_tavily", { query: "q" });
+  const out = await env.tools.dispatchTool("web_search", { query: "q" });
   assert.match(out, /\[K\]/);
-  assert.equal(env.calls[0].headers["X-Tavily-Access-Mode"], "keyless");
-  assert.equal(env.calls[0].headers.Authorization, undefined);
+  const tav = env.calls.find((c) => c.provider === "tavily");
+  assert.equal(tav.headers["X-Tavily-Access-Mode"], "keyless");
+  assert.equal(tav.headers.Authorization, undefined);
   await assert.rejects(env.tools.dispatchTool("web_map", { url: "https://x.example" }), /No Tavily API keys/);
 });
 

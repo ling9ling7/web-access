@@ -1,7 +1,7 @@
-const { exaSearch, exaAnswer, exaContents, exaSpend, EXA_CATEGORIES } = require("./exa-client.js");
-const { fetchDocument, paginate, findInText, UnsupportedContentError, BlockedUrlError } = require("./web-fetcher.js");
+const { exaSearch, exaAnswer, exaContents, exaSpend, EXA_CATEGORIES, exaAgentCreate, exaAgentWait, AGENT_EFFORTS, AGENT_TERMINAL } = require("./exa-client.js");
+const { fetchDocument, paginate, findInText, UnsupportedContentError, BlockedUrlError, BogusDnsError } = require("./web-fetcher.js");
 const { stripLinks } = require("./html-markdown.js");
-const { mergeResults, formatItems, truncate, capPerDomain, stripRepeatedLines } = require("./formatter.js");
+const { formatItems, truncate, capPerDomain, stripRepeatedLines } = require("./formatter.js");
 const { searchGithub, readGithub } = require("./github-client.js");
 const {
   tavilySearch,
@@ -19,12 +19,10 @@ const { loadKeys: loadTavilyKeys, keySource: tavilyKeySource } = require("./tavi
 const { hasKeys: hasExaKeys, loadKeys: loadExaKeys, keySource: exaKeySource } = require("./exa-rotator.js");
 const { describeKeys, stateFile, maskKey } = require("./key-health.js");
 const budget = require("./budget.js");
-const { getDefaultProvider, loadConfig, configPath } = require("./config.js");
+const { loadConfig, configPath } = require("./config.js");
 const cache = require("./cache.js");
 
-const MAX_QUERIES = 5;
 const MAX_URLS = 10;
-const DEFAULT_PER_DOMAIN = 3;
 
 // ── Shared schema fragments ──────────────────────────────────
 
@@ -55,8 +53,8 @@ const FILTER_PROPS = {
 };
 const PER_DOMAIN_PROP = {
   type: "number",
-  description: "Max results from one domain (default 3; 0 = unlimited; not applied when 'site' is set)",
-  default: DEFAULT_PER_DOMAIN,
+  description: "Max results from one domain (default 0 = unlimited; not applied when 'site' is set)",
+  default: 0,
 };
 const CATEGORY_PROP = {
   type: "string",
@@ -101,49 +99,12 @@ const TOOLS = [
   {
     name: "web_search",
     description:
-      "Search the web for current/recent information, news, documentation, or anything beyond your knowledge cutoff. Returns titles, URLs, dates and snippets. Pass several 'queries' to research a topic from different angles in one call (results merged and deduplicated). Uses Exa and/or Tavily depending on 'provider'.",
+      "Search the web for current/recent information, news, documentation, or anything beyond your knowledge cutoff. Always queries both Exa and Tavily in parallel and returns 4 results from each. If one provider fails, the other's results are returned with a note. Snippets are excerpts: for long articles raise maxCharsPerResult or open the best hits with web_get_contents. For breaking memes/slang add recency and try 2-3 rephrased queries.",
     annotations: readOnly("Web search"),
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "Search query — be specific for best results" },
-        queries: {
-          type: "array",
-          items: { type: "string" },
-          description: `Several queries at once (max ${MAX_QUERIES}), run in parallel and merged — use instead of, or in addition to, 'query'`,
-        },
-        numResults: { type: "number", description: "Results per query (1–10, default 5)", default: 5 },
-        ...FILTER_PROPS,
-        category: CATEGORY_PROP,
-        provider: {
-          type: "string",
-          description:
-            "'auto' (default: Exa first, Tavily on error), 'exa', 'tavily', or 'both' (Exa + Tavily in parallel, merged with rank fusion and deduplicated — broader coverage for research, uses credits on both). Defaults to the configured provider.",
-          enum: ["auto", "exa", "tavily", "both"],
-        },
-        includeAnswer: {
-          type: "boolean",
-          description:
-            "Also return a short AI-generated answer (Tavily answer and/or Exa /answer — needs a key for that provider). In 'both' mode answers from both are shown for cross-checking.",
-          default: false,
-        },
-        maxCharsPerResult: SNIPPET_PROP,
-        maxPerDomain: PER_DOMAIN_PROP,
-        livecrawl: LIVECRAWL_PROP,
-        fresh: FRESH_PROP,
-      },
-    },
-  },
-  {
-    name: "web_search_exa",
-    description:
-      "Search with Exa only (works keyless; with Exa keys uses the REST API with native filters and key rotation).",
-    annotations: readOnly("Exa search"),
-    inputSchema: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "Search query" },
-        numResults: { type: "number", description: "Number of results (1–10, default 5)", default: 5 },
         ...FILTER_PROPS,
         category: CATEGORY_PROP,
         type: {
@@ -152,6 +113,24 @@ const TOOLS = [
           enum: ["auto", "lite", "deep"],
           default: "auto",
         },
+        searchDepth: {
+          type: "string",
+          description: "Tavily depth: 'basic' (1 credit) or 'advanced' (2 credits, better relevance)",
+          enum: ["basic", "advanced"],
+          default: "basic",
+        },
+        topic: {
+          type: "string",
+          description: "Tavily topic: 'general', 'news', or 'finance'",
+          enum: ["general", "news", "finance"],
+          default: "general",
+        },
+        includeAnswer: {
+          type: "boolean",
+          description:
+            "Also return short AI-generated answers from Tavily and/or Exa above the results (needs a key for that provider).",
+          default: false,
+        },
         maxCharsPerResult: SNIPPET_PROP,
         maxPerDomain: PER_DOMAIN_PROP,
         livecrawl: LIVECRAWL_PROP,
@@ -161,38 +140,36 @@ const TOOLS = [
     },
   },
   {
-    name: "web_search_tavily",
+    name: "web_research",
     description:
-      "Search with Tavily only. Requires a Tavily API key (tvly-...). Supports news/finance topics, advanced depth, native domain/date filters and an optional AI answer.",
-    annotations: readOnly("Tavily search"),
+      "Deep multi-step web research via Exa Agent: describe what you want and it searches dozens of angles, reads sources and returns a grounded report with citations. Long-running: if it doesn't finish within waitSeconds, call again with run_id to collect the result. Requires an Exa API key.",
+    annotations: readOnly("Deep research"),
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Search query" },
-        numResults: { type: "number", description: "Number of results (1–20, default 5)", default: 5 },
-        ...FILTER_PROPS,
-        searchDepth: {
+        query: { type: "string", description: "Research question or instructions. Omit when resuming with run_id." },
+        run_id: { type: "string", description: "Resume/collect a run started earlier." },
+        effort: {
           type: "string",
-          description: "'basic' (1 credit) or 'advanced' (2 credits, better relevance)",
-          enum: ["basic", "advanced"],
-          default: "basic",
+          description: "'minimal' (cheapest) to 'ultra' (deepest); 'auto' lets Exa decide. Higher costs more.",
+          enum: AGENT_EFFORTS,
+          default: "low",
         },
-        topic: {
-          type: "string",
-          description: "'general', 'news', or 'finance'",
-          enum: ["general", "news", "finance"],
-          default: "general",
+        systemPrompt: { type: "string", description: "Extra instructions: source preferences, dedupe rules, output style." },
+        outputSchema: { type: "object", description: "JSON Schema for validated structured output in the result." },
+        budget: { type: "object", description: "Caps for this run, e.g. { maxCostDollars: 1, maxDurationSeconds: 300 }. Exa requires maxCostDollars >= 1." },
+        dataSources: {
+          type: "array",
+          items: { type: "object" },
+          description: "Exa Connect providers, e.g. [{ provider: '...' }].",
         },
-        includeAnswer: {
-          type: "boolean",
-          description: "Include a short AI-generated answer above the results",
-          default: false,
+        previousRunId: { type: "string", description: "Continue from a completed run (e.g. 'find 10 more')." },
+        waitSeconds: {
+          type: "number",
+          description: "How long to wait inline before returning run_id for later collection (default 55, max 300).",
+          default: 55,
         },
-        maxCharsPerResult: SNIPPET_PROP,
-        maxPerDomain: PER_DOMAIN_PROP,
-        fresh: FRESH_PROP,
       },
-      required: ["query"],
     },
   },
   {
@@ -362,26 +339,8 @@ function clampNum(v, def, min, max) {
   return Math.min(Math.max(Number.isFinite(n) && n > 0 ? Math.floor(n) : def, min), max);
 }
 
-/** query + queries → unique, non-empty list (max MAX_QUERIES). */
-function collectQueries(args) {
-  const list = [args.query, ...(Array.isArray(args.queries) ? args.queries : [])]
-    .map((q) => (typeof q === "string" ? q.trim() : ""))
-    .filter(Boolean);
-  return [...new Set(list)].slice(0, MAX_QUERIES);
-}
-
 function requireQuery(args) {
   if (!args.query || !String(args.query).trim()) throw new Error("Search query is required");
-}
-
-function hasFilters(args) {
-  return !!(
-    args.site ||
-    args.recency ||
-    args.startDate ||
-    args.endDate ||
-    (Array.isArray(args.excludeSite) ? args.excludeSite.length : args.excludeSite)
-  );
 }
 
 /** Map an Exa category to the closest Tavily topic (for fallbacks / both mode). */
@@ -440,149 +399,123 @@ function renderAnswers(answers) {
     .join("\n\n");
 }
 
-function perDomainLimit(args) {
-  if (args.site) return 0;
-  return args.maxPerDomain === undefined || args.maxPerDomain === null ? DEFAULT_PER_DOMAIN : Number(args.maxPerDomain);
-}
+/** Fixed behavior: every search returns this many results from each provider. */
+const RESULTS_PER_PROVIDER = 4;
 
-function renderSearch({ answers = [], items, showSources = false, showQueries = false, notes = [], header = "", args }) {
-  const parts = [];
-  if (header) parts.push(header);
-  const ans = renderAnswers(answers);
-  if (ans) parts.push(ans);
-  const capped = capPerDomain(items, perDomainLimit(args));
-  parts.push(formatItems(capped, { maxCharsPerResult: args.maxCharsPerResult, showSources, showQueries }));
-  const allNotes = [...notes];
-  if (capped.length < items.length) {
-    allNotes.push(`${items.length - capped.length} more result(s) from already-listed domains hidden (maxPerDomain)`);
+function formatProviderSection(name, items, args) {
+  const top = items.slice(0, RESULTS_PER_PROVIDER);
+  const explicit = args.maxPerDomain !== undefined && args.maxPerDomain !== null ? Number(args.maxPerDomain) : 0;
+  const capped = args.site ? top : capPerDomain(top, explicit);
+  const out = [`## ${name}`, "", formatItems(capped, { maxCharsPerResult: args.maxCharsPerResult })];
+  if (capped.length < top.length) {
+    out.push("", `_Note: ${top.length - capped.length} more result(s) from already-listed domains hidden (maxPerDomain)_`);
   }
-  if (allNotes.length) parts.push(`_Note: ${allNotes.join("; ")}_`);
-  return parts.join("\n\n---\n\n");
+  return out.join("\n");
 }
 
-/** Exa + Tavily in parallel for one query → { answers, items, notes, showSources }. */
-async function searchBoth(args) {
-  const limit = clampNum(args.numResults, 5, 1, 10);
-  const tavilyEnabled = tavilyAvailable("/search");
+/** Always Exa + Tavily in parallel, 4 results each. One side failing degrades to the other with a note. */
+async function handleWebSearch(args) {
+  requireQuery(args);
+  const withCount = { ...args, numResults: RESULTS_PER_PROVIDER };
+  const tavilyOn = tavilyAvailable("/search");
   const [exa, tavily, exaAns] = await Promise.allSettled([
-    runExa(args),
-    tavilyEnabled ? runTavily(args, { withAnswer: !!args.includeAnswer }) : Promise.resolve(null),
+    runExa(withCount),
+    tavilyOn ? runTavily(withCount, { withAnswer: !!args.includeAnswer }) : Promise.resolve(null),
     maybeExaAnswer(args),
   ]);
 
-  const lists = [];
+  const parts = [];
   const notes = [];
-  if (!tavilyEnabled) notes.push("Tavily skipped (no API key configured) — Exa results only");
-  if (exa.status === "fulfilled") lists.push(exa.value);
+  const answers = [];
+  if (exa.status === "fulfilled") parts.push(formatProviderSection("Exa", exa.value.items, args));
   else notes.push(`Exa failed: ${exa.reason?.message}`);
-  if (tavily.status === "fulfilled" && tavily.value) lists.push(tavily.value);
-  else if (tavilyEnabled) notes.push(`Tavily failed: ${tavily.reason?.message}`);
+  if (tavily.status === "fulfilled" && tavily.value) {
+    parts.push(formatProviderSection("Tavily", tavily.value.items, args));
+    if (tavily.value.answer) answers.push({ source: "Tavily", text: tavily.value.answer });
+  } else if (tavilyOn) notes.push(`Tavily failed: ${tavily.reason?.message}`);
+  else notes.push("Tavily skipped (no API key configured) — Exa results only");
 
-  if (lists.length === 0) throw new Error(`All providers failed — ${notes.join("; ")}`);
-
-  const answers = [
-    tavily.status === "fulfilled" && tavily.value?.answer ? { source: "Tavily", text: tavily.value.answer } : null,
-    exaAns.status === "fulfilled" && exaAns.value
-      ? { source: "Exa", text: exaAns.value.answer, citations: exaAns.value.citations }
-      : null,
-  ].filter(Boolean);
-  return { answers, items: mergeResults(lists, limit * 2), notes, showSources: true };
+  if (!parts.length) throw new Error(`All providers failed — ${notes.join("; ")}`);
+  if (exaAns.status === "fulfilled" && exaAns.value) {
+    answers.push({ source: "Exa", text: exaAns.value.answer, citations: exaAns.value.citations });
+  }
+  if (args.includeAnswer && !answers.length) notes.push("no AI answer available (needs a Tavily or Exa API key)");
+  const ans = renderAnswers(answers);
+  if (ans) parts.unshift(ans);
+  if (notes.length) parts.push(`_Note: ${notes.join("; ")}_`);
+  return parts.join("\n\n---\n\n");
 }
 
-/** Run primary, fall back to secondary on error. */
-async function withFallback(primary, secondary, label) {
-  try {
-    return await primary();
-  } catch (err) {
-    console.error(`[web_search] ${label} failed (${err.message}), falling back`);
-    return await secondary();
-  }
-}
+// ── Deep research (Exa Agent) ──────────────────────────────────
 
-/** One query with the configured provider strategy → { answers, items, notes, showSources }. */
-async function searchOnce(args) {
-  const provider = String(args.provider || getDefaultProvider()).toLowerCase();
-  if (provider === "both") return await searchBoth(args);
+const DEFAULT_RESEARCH_WAIT_MS = 55000;
+const MAX_RESEARCH_WAIT_MS = 300000;
 
-  const tavilyOn = tavilyAvailable("/search");
-  const exa = () => runExa(args);
-  const tavily = () => runTavily(args, { withAnswer: !!args.includeAnswer });
-  const notes = [];
-
-  let order; // [primary, secondary|null]
-  if (provider === "exa" || !tavilyOn) {
-    order = [exa, null];
-    if (provider === "tavily") notes.push("Tavily requested but no Tavily API key is configured — used Exa instead");
-  } else if (provider === "tavily") {
-    order = [tavily, exa];
-  } else if (hasFilters(args) && !hasExaKeys() && !args.category) {
-    // auto: keyless Exa can only take filters as query hints, Tavily has
-    // native ones — so prefer Tavily for filtered queries.
-    order = [tavily, exa];
-  } else {
-    order = [exa, tavily];
-  }
-
-  // Exa answer runs in parallel with the search when the result comes from Exa.
-  const exaAnsP = order[0] === exa ? maybeExaAnswer(args) : Promise.resolve(null);
-  const result = order[1]
-    ? await withFallback(order[0], order[1], order[0] === exa ? "Exa" : "Tavily")
-    : await order[0]();
-
-  const answers = [];
-  if (result.source === "tavily" && result.answer) answers.push({ source: "Tavily", text: result.answer });
-  const ea = await exaAnsP;
-  if (ea) answers.push({ source: "Exa", text: ea.answer, citations: ea.citations });
-  if (args.includeAnswer && !answers.length) {
-    notes.push("no AI answer available (needs a Tavily or Exa API key)");
-  }
-  return { answers, items: result.items, notes, showSources: false };
-}
-
-async function handleWebSearch(args) {
-  const queries = collectQueries(args);
-  if (!queries.length) throw new Error("Search query is required ('query' or 'queries')");
-
-  if (queries.length === 1) {
-    const r = await searchOnce({ ...args, query: queries[0] });
-    return renderSearch({ ...r, args });
-  }
-
-  // Several queries: run in parallel, merge with rank fusion across queries.
-  const settled = await Promise.allSettled(queries.map((q) => searchOnce({ ...args, query: q })));
-  const lists = [];
-  const answers = [];
-  const notes = [];
-  let showSources = false;
-  settled.forEach((s, i) => {
-    const q = queries[i];
-    if (s.status === "fulfilled") {
-      lists.push({ source: String(i + 1), items: s.value.items });
-      answers.push(...s.value.answers.map((a) => ({ ...a, query: q })));
-      notes.push(...s.value.notes.map((n) => `query ${i + 1}: ${n}`));
-      showSources = showSources || s.value.showSources;
-    } else {
-      notes.push(`query ${i + 1} failed: ${s.reason?.message}`);
+function agentSources(run) {
+  const out = [];
+  const push = (u, t) => {
+    if (typeof u === "string" && u && !out.some((x) => x.url === u)) out.push({ url: u, title: t || u });
+  };
+  const fromList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const c of list) {
+      if (typeof c === "string") push(c);
+      else if (c) push(c.url || c.source?.url, c.title);
     }
+  };
+  const g = run?.output?.grounding ?? run?.grounding;
+  if (Array.isArray(g)) fromList(g);
+  else if (g && typeof g === "object") for (const v of Object.values(g)) (Array.isArray(v) ? fromList(v) : push(v?.url, v?.title));
+  fromList(run?.output?.citations ?? run?.citations);
+  return out.slice(0, 15);
+}
+
+function formatAgentRun(run, query) {
+  const id = run?.id || run?.runId || run?.requestId || "unknown";
+  const status = run?.status || "unknown";
+  if (!AGENT_TERMINAL.has(status)) {
+    const parts = [`_Research still ${status}. Call web_research again with run_id: \`${id}\` to collect the result._`];
+    const partial = run?.output?.text || run?.text;
+    if (partial) parts.push(`**Partial result:**\n\n${String(partial).trim()}`);
+    return parts.join("\n\n---\n\n");
+  }
+  if (status !== "completed") {
+    const why = run?.error?.message || run?.error || run?.statusText || "no details";
+    throw new Error(`Research run ${id} ${status}: ${typeof why === "string" ? why : JSON.stringify(why).slice(0, 300)}`);
+  }
+  const cost = Number(run?.costDollars?.total ?? run?.costDollars);
+  const parts = [
+    `## Research: ${query || run?.input || run?.query || id}`,
+    `**Run:** \`${id}\` · status: completed${Number.isFinite(cost) ? ` · cost: $${cost.toFixed(4)}` : ""}`,
+  ];
+  const text = run?.output?.text || run?.text;
+  if (text) parts.push(String(text).trim());
+  const structured = run?.output?.structured ?? run?.structured;
+  if (structured !== undefined && structured !== null) parts.push(`### Structured result\n\n\`\`\`json\n${JSON.stringify(structured, null, 2)}\n\`\`\``);
+  const sources = agentSources(run);
+  if (sources.length) parts.push(`### Sources\n\n${sources.map((s, i) => `${i + 1}. [${s.title}](${s.url})`).join("\n")}`);
+  return parts.join("\n\n---\n\n");
+}
+
+async function handleWebResearch(args) {
+  const waitMs = Math.min(Math.max((Number(args.waitSeconds) || 55) * 1000, 1000), MAX_RESEARCH_WAIT_MS);
+  if (args.run_id) {
+    return formatAgentRun(await exaAgentWait(String(args.run_id), { waitMs }), "");
+  }
+  const query = typeof args.query === "string" ? args.query.trim() : "";
+  if (!query) throw new Error("Research query is required ('query' or 'run_id')");
+  const created = await exaAgentCreate({
+    query,
+    effort: args.effort,
+    systemPrompt: args.systemPrompt,
+    outputSchema: args.outputSchema,
+    budget: args.budget,
+    dataSources: args.dataSources,
+    previousRunId: args.previousRunId,
   });
-  if (!lists.length) throw new Error(`All queries failed — ${notes.join("; ")}`);
-
-  const per = clampNum(args.numResults, 5, 1, 10);
-  const items = mergeResults(lists, Math.min(per * queries.length, 25), { tag: "queries" });
-  const header = `_${queries.length} queries: ${queries.map((q, i) => `${i + 1}. “${q}”`).join(" · ")}_`;
-  return renderSearch({ answers, items, notes, showSources, showQueries: true, header, args });
-}
-
-async function handleExaSearch(args) {
-  requireQuery(args);
-  const r = await runExa(args);
-  return renderSearch({ items: r.items, args });
-}
-
-async function handleTavilySearch(args) {
-  requireQuery(args);
-  const r = await runTavily(args, { withAnswer: !!args.includeAnswer });
-  return renderSearch({ answers: r.answer ? [{ source: "Tavily", text: r.answer }] : [], items: r.items, args });
+  const id = created?.id || created?.runId || created?.requestId;
+  if (!id) throw new Error("Exa Agent did not return a run id");
+  return formatAgentRun(await exaAgentWait(id, { waitMs }), query);
 }
 
 // ── Extract / map / crawl ────────────────────────────────────
@@ -660,7 +593,10 @@ async function loadDocument(url) {
   try {
     direct = await fetchDocument(url);
   } catch (err) {
-    if (err instanceof BlockedUrlError) throw err;
+    // Truly internal targets are never fetched nor forwarded. Bogus DNS
+    // (reserved addresses) falls through to Tavily/Exa below, which resolve
+    // from their own network.
+    if (err instanceof BlockedUrlError && !(err instanceof BogusDnsError)) throw err;
     directErr = err;
   }
 
@@ -787,7 +723,6 @@ async function handleStatus() {
     "## web-access status",
     "",
     `**Config file:** \`${configPath()}\``,
-    `**Default provider:** ${getDefaultProvider()}`,
     "",
     `**Exa:** ${
       exaKeys.length ? `${exaKeys.length} key(s) from ${exaKeySource()} · REST API` : "keyless (anonymous MCP endpoint)"
@@ -845,8 +780,6 @@ async function handleStatus() {
 
 const CACHEABLE = {
   web_search: handleWebSearch,
-  web_search_exa: handleExaSearch,
-  web_search_tavily: handleTavilySearch,
   web_extract_tavily: handleTavilyExtract,
   web_map: handleMap,
   web_crawl: handleCrawl,
@@ -861,6 +794,7 @@ async function dispatchTool(toolName, args = {}) {
     return await cache.cached(toolName, keyArgs, () => handler(args));
   }
   if (toolName === "web_get_contents") return await handleGetContents(args); // caches documents internally
+  if (toolName === "web_research") return await handleWebResearch(args); // never cached: each run is fresh paid work
   if (toolName === "web_access_status") return await handleStatus();
   if (toolName === "github_search") return await handleGithubSearch(args);
   throw new Error(`Unknown tool: ${toolName}`);

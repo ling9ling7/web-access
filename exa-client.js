@@ -94,6 +94,12 @@ async function withRotation(fn, { allowKeyless }) {
   throw lastError || new Error("Exa request failed");
 }
 
+/** Error payloads are strings on /search but objects on /agent/runs: serialize, never String(). */
+function errText(v) {
+  if (v === null || v === undefined || v === "") return "";
+  return typeof v === "string" ? v : JSON.stringify(v);
+}
+
 /** Classify a non-OK HTTP response; benches the key when it is the key's fault. */
 async function httpError(response, key) {
   let detail = "";
@@ -101,12 +107,12 @@ async function httpError(response, key) {
     const body = await response.text();
     try {
       const j = JSON.parse(body);
-      detail = [j.tag, j.error].filter(Boolean).join(": ") || body;
+      detail = [j.tag, errText(j.error), j.message].filter(Boolean).join(": ") || body;
     } catch {
       detail = body;
     }
   } catch {}
-  const msg = `Exa error ${response.status}: ${String(detail).slice(0, 300)}`;
+  const msg = `Exa error ${response.status}: ${String(detail).slice(0, 500)}`;
   if (key && shouldRotate(response.status)) {
     markFailure("exa", key, response.status, { retryAfter: response.headers?.get?.("retry-after") });
     return new RetryableError(msg);
@@ -285,6 +291,74 @@ async function exaContents(url) {
   );
 }
 
+// ── Agent (async research runs, requires a key) ──────────────────
+
+const AGENT_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "ultra", "auto"];
+const AGENT_TERMINAL = new Set(["completed", "failed", "cancelled"]);
+// Run ids whose cost was already recorded: resuming a completed run twice
+// must not double-count spend (process-local guard).
+const _agentRecorded = new Set();
+
+async function restGet(endpoint, key, timeoutMs) {
+  let response;
+  try {
+    response = await fetch(`${EXA_API}${endpoint}`, {
+      method: "GET",
+      headers: { "x-api-key": key },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    throw new RetryableError(`Exa network error: ${err.message}`);
+  }
+  if (!response.ok) throw await httpError(response, key);
+  return await response.json();
+}
+
+function recordAgentCost(run) {
+  const cost = Number(run?.costDollars?.total ?? run?.costDollars);
+  if (!Number.isFinite(cost) || cost < 0) return;
+  const id = run?.id || run?.runId || run?.requestId;
+  if (id && _agentRecorded.has(id)) return;
+  if (id) _agentRecorded.add(id);
+  _spend.total = Math.round((_spend.total + cost) * 1e6) / 1e6;
+  _spend.requests += 1;
+  budget.record("exa", cost);
+}
+
+async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchema, budget: runBudget, dataSources, previousRunId }) {
+  const body = { query };
+  if (effort) body.effort = effort;
+  if (systemPrompt) body.systemPrompt = systemPrompt;
+  if (outputSchema) body.outputSchema = outputSchema;
+  if (runBudget) body.budget = runBudget;
+  if (dataSources) body.dataSources = dataSources;
+  if (previousRunId) body.previousRunId = previousRunId;
+  return withRotation(async (key, t) => restPost("/agent/runs", body, key, t), { allowKeyless: false });
+}
+
+async function exaAgentGet(runId) {
+  return withRotation(async (key, t) => restGet(`/agent/runs/${encodeURIComponent(runId)}`, key, t), {
+    allowKeyless: false,
+  });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Poll a run until terminal or waitMs elapses. Unknown statuses wait it out (safer than misreporting). */
+async function exaAgentWait(runId, { waitMs = 55000, pollMs = 4000 } = {}) {
+  const deadline = Date.now() + waitMs;
+  let run = null;
+  for (;;) {
+    run = await exaAgentGet(runId);
+    if (AGENT_TERMINAL.has(run?.status)) {
+      recordAgentCost(run);
+      return run;
+    }
+    if (Date.now() >= deadline) return run;
+    await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
+  }
+}
+
 function tryParseSse(body) {
   for (const line of body.split("\n").filter((l) => l.startsWith("data:"))) {
     const payload = line.slice(5).trim();
@@ -305,4 +379,4 @@ function tryParseJson(body) {
   return null;
 }
 
-module.exports = { exaSearch, exaAnswer, exaContents, exaSpend, callExaMcp, EXA_CATEGORIES, EXA_TYPES };
+module.exports = { exaSearch, exaAnswer, exaContents, exaSpend, callExaMcp, exaAgentCreate, exaAgentGet, exaAgentWait, EXA_CATEGORIES, EXA_TYPES, AGENT_EFFORTS, AGENT_TERMINAL };
