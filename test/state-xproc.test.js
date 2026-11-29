@@ -198,14 +198,25 @@ test("cooldowns: deleting one key in one process keeps another process's key", a
 
 test("budget: when only one slot is left, exactly one of four processes reserves it", async () => {
   const s = freshState(); // config already has exa.dailyBudgetUsd = 1
+  // Each child holds its reservation for a while, so every owner is alive
+  // while the others reserve: pending stays 0.3/0.6/0.9 and only the last
+  // arrival can fail. (Owners that exit immediately could have their pids
+  // reused, and the reaper's dead-pid check would then conservatively keep
+  // their fresh-TTL reservations — that is tested separately below.)
   const RESERVE = `
 const b = require(process.argv[1]);
-try { b.reserve("exa", 0.3); process.exit(0); } catch { process.exit(1); }
+try {
+  b.reserve("exa", 0.3);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);
+  process.exit(0);
+} catch {
+  process.exit(1);
+}
 `;
   const codes = await Promise.all(
     Array.from({ length: 4 }, () => runChild(RESERVE, [path.join(ROOT, "budget.js")], s.env))
   );
-  assert.deepEqual(codes, [0, 0, 0, 1].sort(), "3 fit under $1, the 4th is refused");
+  assert.equal(codes.filter((c) => c === 0).length, 3, "3 fit under $1, the 4th is refused");
   assert.equal(s.read().spend.exa, 0, "a pending reservation is not spend yet");
   s.cleanup();
 });
