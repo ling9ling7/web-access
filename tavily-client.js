@@ -8,7 +8,47 @@ const TAVILY_API = "https://api.tavily.com";
 // Endpoints Tavily serves in keyless mode (opt-in: "tavily": { "keyless": true }).
 const KEYLESS_ENDPOINTS = new Set(["/search", "/extract"]);
 
-const TAV_CALL_EST = 1; // credits reserved up-front per keyed call (≈ one basic search)
+// Tavily official credit pricing (docs.tavily.com/documentation/api-credits,
+// fetched 2026-11-29). Reserved up-front per endpoint BEFORE the request;
+// settled from usage.credits afterwards when the API reports it.
+//   search: 1 (basic) / 2 (advanced) per request
+//   extract: 1 (basic) / 2 (advanced) per 5 successful URLs — failures free
+//   map: 1 per 10 pages, 2 with instructions
+//   crawl: map cost + extract cost (10 pages basic = 1 + 2 = 3 credits)
+function estimateTavilyCredits(endpoint, payload) {
+  const extAdv = payload?.extract_depth === "advanced" ? 2 : 1;
+  switch (endpoint) {
+    case "/search":
+      return payload?.search_depth === "advanced" ? 2 : 1;
+    case "/extract": {
+      const n = Array.isArray(payload?.urls) && payload.urls.length ? payload.urls.length : 1;
+      return Math.ceil(n / 5) * extAdv;
+    }
+    case "/map": {
+      const pages = Math.max(1, Number(payload?.limit) || 50);
+      return Math.ceil(pages / 10) * (payload?.instructions ? 2 : 1);
+    }
+    case "/crawl": {
+      const pages = Math.max(1, Number(payload?.limit) || 10);
+      const map = Math.ceil(pages / 10) * (payload?.instructions ? 2 : 1);
+      const extract = Math.ceil(pages / 5) * extAdv;
+      return map + extract;
+    }
+    default:
+      return 10; // unknown endpoint — reserve conservatively
+  }
+}
+
+/** Actual credits as reported by Tavily (include_usage), or undefined. */
+function usageCredits(data) {
+  const n = Number(data?.usage?.credits);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+const DEFAULT_DEADLINE_MS = 45000; // total budget across all keys
+const MAX_ATTEMPT_MS = 30000;
+
+class RetryableError extends Error {}
 
 function keylessEnabled() {
   return loadConfig()?.tavily?.keyless === true;
@@ -19,30 +59,21 @@ function tavilyAvailable(endpoint = "/search") {
   return hasKeys() || (keylessEnabled() && KEYLESS_ENDPOINTS.has(endpoint));
 }
 
-/** Credits for a call: what Tavily reports (include_usage), else an estimate. */
-function creditsUsed(endpoint, payload, data) {
-  const reported = Number(data?.usage?.credits);
-  if (Number.isFinite(reported)) return reported;
-  const adv = payload.search_depth === "advanced" || payload.extract_depth === "advanced" ? 2 : 1;
-  const n = (data?.results || []).length;
-  if (endpoint === "/search") return adv;
-  if (endpoint === "/extract") return Math.ceil(n / 5) * adv;
-  const map = Math.ceil(n / 10) * (payload.instructions ? 2 : 1);
-  return endpoint === "/crawl" ? map + Math.ceil(n / 5) * adv : map;
-}
-const DEFAULT_DEADLINE_MS = 45000; // total budget across all keys
-const MAX_ATTEMPT_MS = 30000;
-
-class RetryableError extends Error {}
-
 /**
  * POST to a Tavily endpoint, rotating through healthy keys.
  * Without keys, only the opt-in keyless mode ("tavily": { "keyless": true })
  * is available, for /search and /extract.
  * Key/quota errors put the key on cooldown and try the next one; 5xx and
  * network errors try the next key; anything else fails fast.
+ *
+ * Budget: the endpoint-based estimate is reserved BEFORE the request (shared
+ * across processes), settled from usage.credits on success (the estimate,
+ * marked as such, when the API reports nothing), and released on failure.
  */
-async function callTavily(endpoint, payload, { deadlineMs } = {}) {
+async function callTavily(endpoint, payloadIn, { deadlineMs } = {}) {
+  const payload = { ...payloadIn, include_usage: true };
+  const cfgTimeout = Number(loadConfig()?.tavily?.timeoutMs);
+  const total = deadlineMs || (cfgTimeout > 0 ? cfgTimeout : DEFAULT_DEADLINE_MS);
   const keyless = !hasKeys() && keylessEnabled() && KEYLESS_ENDPOINTS.has(endpoint);
   if (!hasKeys() && !keyless) {
     throw new Error(
@@ -51,31 +82,38 @@ async function callTavily(endpoint, payload, { deadlineMs } = {}) {
     );
   }
   budget.assertBudget("tavily");
-  budget.reserve("tavily", TAV_CALL_EST);
+  const est = estimateTavilyCredits(endpoint, payload);
+  const resId = budget.reserve("tavily", est, { ttlMs: total + 60000 });
   const done = { v: false };
-  const finish = (cost) => {
+  const finish = (data) => {
     if (done.v) return;
     done.v = true;
-    budget.settle("tavily", TAV_CALL_EST, cost);
+    const real = usageCredits(data);
+    budget.settle("tavily", resId, real, real === undefined ? { estimated: true } : {});
   };
-  payload = { ...payload, include_usage: true };
+  const finishFail = () => {
+    if (done.v) return;
+    done.v = true;
+    budget.release("tavily", resId); // a failed request releases its reservation, books nothing
+  };
 
   if (keyless) {
-    const cfgTimeout = Number(loadConfig()?.tavily?.timeoutMs);
-    const t = deadlineMs || (cfgTimeout > 0 ? cfgTimeout : DEFAULT_DEADLINE_MS);
-    const data = await attemptOnce(endpoint, payload, null, t);
-    finish(creditsUsed(endpoint, payload, data));
-    return data;
+    try {
+      const data = await attemptOnce(endpoint, payload, null, total);
+      finish(data);
+      return data;
+    } catch (err) {
+      finishFail();
+      throw err;
+    }
   }
 
   const keys = keysInRotationOrder();
   if (keys.length === 0) {
-    finish();
+    finishFail();
     throw new Error("All Tavily keys are cooling down (rate-limited or out of credits).");
   }
 
-  const cfgTimeout = Number(loadConfig()?.tavily?.timeoutMs);
-  const total = deadlineMs || (cfgTimeout > 0 ? cfgTimeout : DEFAULT_DEADLINE_MS);
   const deadline = Date.now() + total;
   let lastError = null;
 
@@ -89,18 +127,18 @@ async function callTavily(endpoint, payload, { deadlineMs } = {}) {
     try {
       const data = await attemptOnce(endpoint, payload, key, Math.min(remaining, Math.max(MAX_ATTEMPT_MS, total / 2)));
       markSuccess("tavily", key);
-      finish(creditsUsed(endpoint, payload, data));
+      finish(data);
       return data;
     } catch (err) {
       if (!(err instanceof RetryableError)) {
-        finish();
+        finishFail();
         throw err;
       }
       lastError = err;
       if (i < keys.length - 1) console.error(`[tavily] Key #${i + 1}: ${err.message} — trying next key...`);
     }
   }
-  finish();
+  finishFail();
   throw lastError || new Error("Tavily request failed");
 }
 

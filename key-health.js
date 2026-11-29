@@ -93,42 +93,63 @@ function readStateFile() {
 }
 
 /**
- * Best-effort cross-process lock on the state file. A second process that
- * finds the lock waits (up to ~3s) and, if it is stale (holder died / too
- * old), takes it over. If it still cannot acquire it, it proceeds unlocked
- * rather than deadlock — for a local tool that is safer than hanging.
+ * Cross-process lock on the state file. A second process that finds the lock
+ * waits (up to ~3s) and, if it is stale (holder died / too old), takes it
+ * over atomically. If it still cannot acquire it, the acquisition THROWS —
+ * callers must retry a finite number of times; writing the state file
+ * without the lock is never an option.
  *
  * Lock file carries { pid, at, token } in a single write, so it never sits
  * in an empty state long enough for a waiter to mistake init for a dead
- * holder. Release is fenced on the token: a holder whose lock was broken
- * over by a waiter cannot delete the lock a new holder has since taken.
+ * holder. A stale lock is broken by RENAME (atomic: exactly one waiter wins,
+ * the losers see ENOENT and keep waiting). Release is fenced on the token:
+ * a holder whose lock was broken over by a waiter cannot delete the lock a
+ * new holder has since taken.
+ *
+ * WEB_ACCESS_LOCK_WAIT_MS / WEB_ACCESS_LOCK_STALE_MS override the limits
+ * (used by tests to exercise the stale-break path without waiting 15s).
  */
+class StateLockError extends Error {
+  constructor(message, { cause, retryable = true } = {}) {
+    super(message);
+    this.name = "StateLockError";
+    this.retryable = retryable;
+    if (cause) this.cause = cause;
+  }
+}
 const _lockSAB = typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new SharedArrayBuffer(4)) : null;
 const syncSleep = (ms) => {
   if (_lockSAB) Atomics.wait(_lockSAB, 0, 0, ms);
 };
-const LOCK_WAIT_MS = 3000; // give up waiting after this (proceed unlocked rather than hang)
-const LOCK_STALE_MS = 15000; // a lock whose meta is older than this was left by a dead holder
 const LOCK_EMPTY_GRACE_MS = 2000; // an unreadable lock is only broken if it has persisted this long
 const LOCK_RETRY_CODES = new Set(["EACCES", "EPERM", "EAGAIN", "EINTR", "EBUSY"]);
+const envMs = (k, d) => {
+  const n = Number(process.env[k]);
+  return Number.isFinite(n) && n > 0 ? n : d;
+};
 
 function acquireStateLock(file) {
   const lp = `${file}.lock`;
   const token = crypto.randomBytes(8).toString("hex");
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const waitMs = envMs("WEB_ACCESS_LOCK_WAIT_MS", 3000);
+  const deadline = Date.now() + waitMs;
   for (;;) {
     try {
       // Create the lock and its meta in one call so the file never exists
       // empty in steady state.
       fs.writeFileSync(lp, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { flag: "wx", mode: 0o600 });
+      sweepStaleLockFiles(file);
       return { lp, token };
     } catch (err) {
       if (err.code !== "EEXIST") {
-        // Transient failure (antivirus scan, busy file): back off briefly and
-        // retry within the deadline instead of silently proceeding unlocked.
-        if (!LOCK_RETRY_CODES.has(err.code) || Date.now() >= deadline) return null;
-        syncSleep(20);
-        continue;
+        // Transient failure (antivirus scan, busy file): back off and retry
+        // within the deadline. Anything else is reported as an error — the
+        // caller must not proceed without the lock.
+        if (LOCK_RETRY_CODES.has(err.code) && Date.now() < deadline) {
+          syncSleep(20);
+          continue;
+        }
+        throw new StateLockError(`cannot create state lock ${lp}: ${err.code || "?"} ${err.message}`, { cause: err });
       }
       let meta = null;
       let mtime = -1;
@@ -136,24 +157,46 @@ function acquireStateLock(file) {
         mtime = fs.statSync(lp).mtimeMs;
         meta = JSON.parse(fs.readFileSync(lp, "utf-8"));
       } catch {}
-      let stale;
-      if (meta && Number.isFinite(Number(meta.at))) {
-        stale = Date.now() - Number(meta.at) > LOCK_STALE_MS;
-      } else {
-        // Unreadable/empty lock: only break it if it has persisted — a fresh
-        // one belongs to a holder that is still writing its meta.
-        stale = mtime >= 0 && Date.now() - mtime > LOCK_EMPTY_GRACE_MS;
-      }
+      const stale =
+        meta && Number.isFinite(Number(meta.at))
+          ? Date.now() - Number(meta.at) > envMs("WEB_ACCESS_LOCK_STALE_MS", 15000)
+          : mtime >= 0 && Date.now() - mtime > LOCK_EMPTY_GRACE_MS; // fresh unreadable lock: holder still writing
       if (stale) {
+        // Atomic break: only one waiter can rename the stale lock; everyone
+        // else sees ENOENT and simply waits for the fresh one.
         try {
-          fs.unlinkSync(lp);
-        } catch {}
+          fs.renameSync(lp, `${lp}.stale-${token}`);
+        } catch (e2) {
+          if (e2.code !== "ENOENT") {
+            try {
+              fs.unlinkSync(lp); // last resort on platforms where rename is refused
+            } catch {}
+          }
+        }
         continue;
       }
-      if (Date.now() >= deadline) return null;
+      if (Date.now() >= deadline) {
+        throw new StateLockError(`state lock ${lp} still held after ${waitMs}ms (holder pid ${meta?.pid ?? "?"})`);
+      }
       syncSleep(20);
     }
   }
+}
+
+function sweepStaleLockFiles(file) {
+  // Best-effort, as the current lock holder: drop sidecars from old breaks.
+  try {
+    const dir = path.dirname(file);
+    const prefix = `${path.basename(file)}.stale-`;
+    const now = Date.now();
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      const p = path.join(dir, name);
+      try {
+        if (now - fs.statSync(p).mtimeMs > 30 * 60 * 1000) fs.unlinkSync(p);
+      } catch {}
+    }
+  } catch {}
 }
 
 function releaseStateLock(handle) {
@@ -165,42 +208,149 @@ function releaseStateLock(handle) {
   } catch {}
 }
 
-/** Atomically rewrite the state file under a cross-process lock; keeps other sections. */
+/**
+ * Run fn (a single state-file rewrite) with finite retries on retryable
+ * lock errors; persistent lock/write failures are logged, not thrown — the
+ * callers here are fire-and-forget bookkeeping, never the request path.
+ */
+function withLockRetries(fn, { retries = 3, label = "state update" } = {}) {
+  for (let i = 0; ; i++) {
+    try {
+      return fn();
+    } catch (e) {
+      if (e instanceof StateLockError && e.retryable !== false && i < retries) {
+        syncSleep(40 * (i + 1));
+        continue;
+      }
+      console.error(`[web-access] ${label}: ${e.message}`);
+      return false;
+    }
+  }
+}
+
+const STATE_VERSION = 2;
+let _tmpSeq = 0;
+
+/** Atomic, durable rewrite of the state file under the cross-process lock. */
+function writeStateFileLocked(file, data) {
+  const tmp = `${file}.${process.pid}.${++_tmpSeq}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  let fd;
+  try {
+    fd = fs.openSync(tmp, "w", 0o600);
+    fs.writeSync(fd, JSON.stringify(data, null, 2));
+    fs.fsyncSync(fd); // durable before the rename makes it visible
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw new Error(`could not save state ${file}: ${err.code || "?"} ${err.message}`);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+  fs.renameSync(tmp, file);
+}
+
+/** Normalize loaded state (old files / v1 without the new sections). */
+function normalizeState(raw) {
+  const d = raw && typeof raw === "object" ? raw : {};
+  if (!d.cooldowns || typeof d.cooldowns !== "object") d.cooldowns = {};
+  if (!d.spend || typeof d.spend !== "object") d.spend = {};
+  if (!d.reservations || typeof d.reservations !== "object") d.reservations = {};
+  if (!Array.isArray(d.settled)) d.settled = [];
+  return d;
+}
+
+/** Rewrite the state file under the lock; quarantine a corrupt file instead of clobbering it. */
 function updateStateFile(mutate) {
   const file = stateFile();
-  if (!file) return false;
+  if (!file) return false; // state file disabled (memory-only mode)
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
   } catch {}
-  const lock = acquireStateLock(file);
+  const lock = acquireStateLock(file); // throws StateLockError — no lock, no write
   try {
-    const data = readStateFile() || {};
+    let data = normalizeState(null);
+    let raw = "";
+    try {
+      raw = fs.readFileSync(file, "utf-8");
+    } catch {}
+    if (raw.trim()) {
+      try {
+        data = normalizeState(JSON.parse(raw));
+      } catch (e) {
+        const q = `${file}.corrupt-${Date.now()}`;
+        try {
+          fs.renameSync(file, q);
+          console.error(`[web-access] state file ${file} is corrupt (${e.message}); quarantined to ${q}`);
+        } catch {
+          try {
+            fs.unlinkSync(file);
+          } catch {}
+        }
+        data = normalizeState(null);
+      }
+    }
     mutate(data);
-    data.version = 1;
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    data.version = STATE_VERSION;
+    writeStateFileLocked(file, data);
     return true;
-  } catch (err) {
-    console.error(`[web-access] Could not save state to ${file}: ${err.message}`);
-    return false;
   } finally {
     releaseStateLock(lock);
   }
 }
 
-function persist() {
+// ── Cooldowns (targeted cross-process merges — never a whole-map overwrite) ──
+
+/** Upsert or remove ONE fingerprint; other processes' entries survive. */
+function mutateCooldowns(data, fp, value) {
+  const now = Date.now();
+  const cds = data.cooldowns;
+  for (const k of Object.keys(cds)) {
+    if (!cds[k] || Number(cds[k].until) <= now) delete cds[k]; // drop only what already expired
+  }
+  if (value === null) delete cds[fp];
+  else cds[fp] = value;
+}
+
+function refreshMemory() {
   const file = stateFile();
   if (!file) return;
-  const now = Date.now();
-  const cooldowns = {};
-  for (const [k, v] of _state) if (v.until > now) cooldowns[k] = v;
-  if (updateStateFile((data) => (data.cooldowns = cooldowns))) {
-    try {
-      _loadedFrom = file;
-      _loadedMtime = fs.statSync(file).mtimeMs;
-    } catch {}
+  try {
+    _loadedFrom = file;
+    _loadedMtime = fs.statSync(file).mtimeMs;
+  } catch {
+    _loadedFrom = file;
+    _loadedMtime = -1;
   }
+}
+
+function persistCooldownSet(fp, entry) {
+  if (!stateFile()) return true;
+  const ok = withLockRetries(() => updateStateFile((data) => mutateCooldowns(data, fp, entry)), { label: "cooldown update" });
+  if (ok) refreshMemory();
+  return ok;
+}
+
+function persistCooldownRemove(fp) {
+  if (!stateFile()) return true;
+  const ok = withLockRetries(() => updateStateFile((data) => mutateCooldowns(data, fp, null)), { label: "cooldown removal" });
+  if (ok) refreshMemory();
+  return ok;
+}
+
+function persistCooldownsReset() {
+  if (!stateFile()) return true;
+  const ok = withLockRetries(() =>
+    updateStateFile((data) => {
+      data.cooldowns = {};
+    })
+  );
+  if (ok) refreshMemory();
+  return ok;
 }
 
 function shouldRotate(status) {
@@ -221,14 +371,18 @@ function markFailure(provider, key, status, { retryAfter } = {}) {
     const ra = Number.isFinite(secs) ? secs * 1000 : Date.parse(retryAfter) - now;
     if (ra > ms) ms = Math.min(ra, MAX_RETRY_AFTER);
   }
-  _state.set(fingerprint(provider, key), { until: now + ms, status, at: now, provider });
-  persist();
+  const fp = fingerprint(provider, key);
+  const entry = { until: now + ms, status, at: now, provider };
+  _state.set(fp, entry);
+  persistCooldownSet(fp, entry); // targeted: other processes' cooldowns survive
 }
 
 function markSuccess(provider, key) {
   if (!key) return;
   sync();
-  if (_state.delete(fingerprint(provider, key))) persist();
+  const fp = fingerprint(provider, key);
+  _state.delete(fp);
+  persistCooldownRemove(fp); // targeted: removes only this fingerprint
 }
 
 function cooldownOf(provider, key) {
@@ -264,7 +418,7 @@ function describeKeys(provider, keys) {
 
 function reset() {
   _state = new Map();
-  persist();
+  persistCooldownsReset(); // clears only the cooldowns section; spend/reservations survive
 }
 
 module.exports = {
@@ -279,4 +433,8 @@ module.exports = {
   stateFile,
   readStateFile,
   updateStateFile,
+  acquireStateLock,
+  releaseStateLock,
+  fingerprint,
+  StateLockError,
 };
