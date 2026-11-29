@@ -499,7 +499,7 @@ test("agent: owner crash → provisional reap → a new process recovers the lin
   const CREATE = `
 const b = require(process.argv[1]);
 const resId = b.reserve("exa", 1, { ttlMs: 500 });
-if (!b.attachRun("exa", resId, "run-crash")) process.exit(1);
+if (b.attachRun("exa", resId, "run-crash") !== "attached") process.exit(1);
 process.exit(0); // the MCP process dies mid-run, before the reservation lapses
 `;
   assert.equal(await runChild(CREATE, [path.join(ROOT, "budget.js")], s.env), 0);
@@ -549,7 +549,7 @@ test("agent: a new process recovers the runId→reservation link of a run it did
   const CREATE = `
 const b = require(process.argv[1]);
 const resId = b.reserve("exa", 0.3, { ttlMs: 3600e3 });
-if (!b.attachRun("exa", resId, "run-recover")) process.exit(1);
+if (b.attachRun("exa", resId, "run-recover") !== "attached") process.exit(1);
 process.exit(0); // the owner exits inside the 1h window
 `;
   assert.equal(await runChild(CREATE, [path.join(ROOT, "budget.js")], s.env), 0);
@@ -649,5 +649,22 @@ const ec = require(process.argv[1]);
   assert.equal(res.length, 1, "one effective reservation, never two per create");
   assert.equal(res[0].est, 1);
   assert.equal(res[0].runId, "run-c", "the winner's run id is persisted on the reservation");
+  s.cleanup();
+});
+
+test("agent: two processes falling back for the same run id book the cost exactly once", async () => {
+  const s = freshState({ exa: { dailyBudgetUsd: 10 } });
+  const FALLBACK = `
+const b = require(process.argv[1]);
+b.recordAgentActual("exa", "run-xp", 0.3, { estimated: true });
+`;
+  const codes = await Promise.all([
+    runChild(FALLBACK, [path.join(ROOT, "budget.js")], s.env),
+    runChild(FALLBACK, [path.join(ROOT, "budget.js")], s.env),
+  ]);
+  assert.equal(codes.filter((c) => c === 0).length, 2, "both processes finish cleanly (one books, one dedupes)");
+  const st = s.read();
+  assert.equal(st.spend.exa, 0.3, "the fallback booked the cost exactly once across processes");
+  assert.equal(st.agentLedger["run:run-xp"].status, "settled", "the per-run dedupe marker landed");
   s.cleanup();
 });

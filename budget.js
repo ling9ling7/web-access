@@ -483,21 +483,31 @@ function release(provider, id) {
  * the API answers). Persisted in the state file so any later process can
  * recover the association after a restart. No-op when the state file is off
  * (the process-local map in exa-client covers that mode).
+ *
+ * Returns a result code so the caller can act on it — a bare call that is
+ * ignored cannot prove the link landed on disk:
+ *  - "attached" the link was written to the shared state file
+ *  - "missing"  the reservation is already gone (reaped / settled): nothing
+ *               to link; the run's cost will use the per-run fallback booking
+ *  - "failed"   the link could not be written (commit did not reach disk);
+ *               retry the same runId — the reservation is untouched
+ * Lock contention past the bounded retries throws StateLockError.
  */
 function attachRun(provider, resId, runId) {
-  if (typeof resId !== "string" || typeof runId !== "string" || !runId) return false;
-  if (!stateFile()) return true;
-  let ok = false;
-  withBudgetLock(() =>
-    updateStateFile((data) => {
+  if (typeof resId !== "string" || typeof runId !== "string" || !runId) return "missing";
+  if (!stateFile()) return "attached"; // memory-only mode: the process-local map is the link
+  let result = "missing";
+  withBudgetLock(() => {
+    const wrote = updateStateFile((data) => {
       const r = data.reservations?.[resId];
       if (r && r.provider === provider) {
         r.runId = runId;
-        ok = true;
+        result = "attached";
       }
-    })
-  );
-  return ok;
+    });
+    if (!wrote && result === "attached") result = "failed"; // the commit did not reach disk
+  });
+  return result;
 }
 
 /** Find the reservation — or the reaped ledger entry — that a run id belongs to. */
@@ -527,20 +537,29 @@ function agentReservationFor(provider, runId) {
  *                              old day: book the full actual into today
  *  - reaped-estimated + no actual → confirm the estimate as final
  *  - any final ledger status → no-op (duplicate notices settle once)
- * Returns true when this call changed the ledger, false when it was a no-op.
+ *
+ * Returns a result code, never a bare boolean, so callers can act on the
+ * distinction:
+ *  - "applied"    this call changed the ledger (booked / reconciled / confirmed)
+ *  - "deduped"    already accounted for (final ledger status) — a no-op
+ *  - "missing"    neither the reservation nor any ledger entry exists: the
+ *                 association is gone (pruned past retention / state wiped);
+ *                 the caller falls back to the deterministic per-run booking
+ * Throws (StateLockError / write errors) when persistence failed — that is a
+ * "failed" outcome and the caller keeps its retry open.
  */
 function settleAgent(provider, resId, actual, opts = {}) {
-  if (typeof resId !== "string") return false;
+  if (typeof resId !== "string") return "missing";
   const real = numOrNull(actual);
   if (!stateFile()) {
     const mem = _memRes[provider];
-    if (!mem || !mem.has(resId)) return false; // settled or released already — idempotent
+    if (!mem || !mem.has(resId)) return "deduped"; // memory-only: settled or released already
     const est = mem.get(resId);
     mem.delete(resId);
     record(provider, real !== null ? real : est, { estimated: real === null || !!opts.estimated });
-    return true;
+    return "applied";
   }
-  let applied = false;
+  let result = "missing";
   withBudgetLock(() =>
     updateStateFile((data) => {
       normalizeSpend(data); // the reaper may have already reaped this reservation
@@ -562,7 +581,7 @@ function settleAgent(provider, resId, actual, opts = {}) {
           real !== null ? { actual: real } : {}
         );
         pushSettled(data, resId);
-        applied = true;
+        result = "applied";
       } else {
         const entry = (data.agentLedger || {})[resId];
         if (entry && entry.provider === provider && entry.status === "reaped-estimated" && real !== null) {
@@ -582,16 +601,20 @@ function settleAgent(provider, resId, actual, opts = {}) {
           }
           entry.status = "reconciled";
           entry.actual = real;
-          applied = true;
+          entry.date = today(); // the dedupe marker now lives in today's ledger
+          result = "applied";
         } else if (entry && entry.provider === provider && entry.status === "reaped-estimated") {
           entry.status = "confirmed-estimated"; // no cost ever reported: the estimate stands
-          applied = true;
+          entry.date = today();
+          result = "applied";
+        } else if (entry) {
+          result = "deduped"; // a final ledger status: already accounted for
         }
-        // final status or unknown id: already accounted — never a double count
+        // no reservation and no ledger entry: result stays "missing"
       }
     })
   );
-  return applied;
+  return result;
 }
 
 /**

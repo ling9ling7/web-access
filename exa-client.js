@@ -224,7 +224,23 @@ async function restPost(endpoint, body, key, timeoutMs, est, opts = {}) {
     finishFail();
     throw e;
   }
-  const data = await response.json();
+  let data;
+  try {
+    data = await response.json();
+  } catch (err) {
+    if (owned) {
+      // HTTP 200 was received: the server almost certainly PROCESSED the
+      // request (for a create, the run may already exist upstream). A
+      // truncated / corrupt / unreadable body is an UNCERTAIN outcome —
+      // mark it so the caller holds the reservation instead of releasing
+      // it, and so no second create POST is sent under another key.
+      finishFail(); // no-op for the agent's owned reservation — the caller keeps it
+      const e = new RetryableError(`Exa response body unreadable after HTTP 200: ${err.message}`);
+      e.uncertain = true;
+      throw e;
+    }
+    throw err; // plain REST endpoints keep their existing fail-fast semantics
+  }
   const cost = Number(data?.costDollars?.total);
   if (Number.isFinite(cost)) {
     _spend.total += cost;
@@ -485,33 +501,44 @@ function recordAgentCost(run) {
   if (id) _agentInFlight.add(id);
   const cost = Number(run?.costDollars?.total ?? run?.costDollars);
   const hasCost = Number.isFinite(cost) && cost >= 0;
+  // This process's link first, then the shared one. The local mapping is
+  // deleted ONLY after the cost is accounted for — a stale local resId (the
+  // shared association may have been pruned) must never close over an
+  // unbooked cost.
   const local = id ? _agentReserved.get(id) : undefined;
-  if (local) _agentReserved.delete(id);
-  // this process's link, else the shared one (another process / after restart)
   const link = local || (id ? budget.agentReservationFor("exa", id) : null);
-  // Persist FIRST, mark second: if the state write fails (lock contention,
-  // disk error) the run must stay retryable on the next status check, and
-  // the in-process dedupe must not close over an unbooked cost.
+  // Persist FIRST, mark second: a failed write keeps the run retryable on
+  // the next status check, and the in-process dedupe stays open.
   let persisted = false;
   let applied = false;
   try {
     if (link?.resId) {
-      // settles the pending reservation, or reconciles one the reaper already
-      // booked at its estimate — one final amount either way, never both
-      applied = budget.settleAgent("exa", link.resId, hasCost ? cost : undefined, { estimated: hasCost });
-      persisted = true; // applied OR deduped: the cost is accounted for
+      const result = budget.settleAgent("exa", link.resId, hasCost ? cost : undefined, { estimated: hasCost });
+      if (result === "applied") {
+        persisted = true;
+        applied = true; // this call changed the ledger
+      } else if (result === "deduped") {
+        persisted = true; // already accounted for (here or by a sibling) — done
+      } else {
+        // "missing": the reservation AND its ledger entry are gone (pruned
+        // past retention / state wiped). An estimate booked on an older day
+        // is out of reach, so book the actual under the deterministic
+        // per-run key — a sibling process dedupes against that same key.
+        if (hasCost) {
+          applied = budget.recordAgentActual("exa", id, cost, { estimated: true });
+        }
+        persisted = true; // nothing more is recoverable for this run
+      }
     } else if (hasCost) {
-      // association fully gone (state wiped / pruned past retention): book
-      // under the deterministic per-run key so a sibling process dedupes
       applied = budget.recordAgentActual("exa", id, cost, { estimated: true });
       persisted = true;
     } else {
-      persisted = true; // nothing to book: no cost reported, no reservation
+      persisted = true; // nothing to book: no cost reported, no association
     }
   } catch (err) {
     if (id) console.error(`[exa] could not persist the agent cost for run ${id}; the next status check will retry:`, err.message);
     if (id) _agentInFlight.delete(id);
-    return; // keep the retry open; the run's result still reaches the caller
+    return; // keep the local mapping and the retry open; the run's result still reaches the caller
   }
   if (persisted) {
     if (hasCost && applied) {
@@ -520,7 +547,10 @@ function recordAgentCost(run) {
       _spend.total = Math.round((_spend.total + cost) * 1e6) / 1e6;
       _spend.requests += 1;
     }
-    if (id) _agentRecorded.add(id); // marked only after the cost is accounted for
+    if (id) {
+      _agentRecorded.add(id); // marked only after the cost is accounted for
+      _agentReserved.delete(id); // the local mapping dies with the success, not before
+    }
   }
   if (id) _agentInFlight.delete(id);
 }
@@ -572,11 +602,42 @@ async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchem
     throw err;
   }
   const id = run?.id || run?.runId || run?.requestId;
-  if (id) {
-    _agentReserved.set(id, { resId, est: effective });
-    budget.attachRun("exa", resId, id); // durable runId ↔ reservation link in the state file
-  } else {
-    budget.settle("exa", resId, undefined, { estimated: true }); // the create call happened: book the estimate
+  if (!id) {
+    // HTTP 200 with no run identifier: the remote state is UNKNOWN — the run
+    // may exist. HOLD the reservation (the reaper books the estimate when it
+    // lapses) and say so explicitly; a silent "ordinary failure" here would
+    // release budget for a run that may keep spending.
+    throw new Error(
+      `Exa create returned HTTP 200 but no run id (body: ${JSON.stringify(run).slice(0, 200)}); ` +
+        `the run may have been created. Its $${effective} budget stays reserved to cover a possible orphan run. ` +
+        `Check the Exa dashboard before re-sending this research — no automatic retry was made.`
+    );
+  }
+  _agentReserved.set(id, { resId, est: effective }); // the in-process link survives whatever happens next
+  // Persist the runId ↔ reservation link with a bounded retry. The create
+  // POST is already done — an association failure must never re-send it.
+  let attached = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      attached = budget.attachRun("exa", resId, id);
+      if (attached === "attached" || attached === "missing") break; // "failed": retry the same runId
+    } catch (err) {
+      attached = "failed"; // lock contention past the internal retries
+      if (i === 2) {
+        throw new Error(
+          `Exa run ${id} was created but its budget association could not be persisted after 3 attempts (${err.message}). ` +
+            `The $${effective} reservation is kept and the run stays resumable via run_id ${id}; ` +
+            `its cost will fall back to per-run-key booking. No create request was re-sent.`
+        );
+      }
+    }
+    if (i < 2) await new Promise((r) => setTimeout(r, 100 * (i + 1)));
+  }
+  if (attached === "missing") {
+    // the reservation lapsed (reaped / settled) while the create was in flight:
+    // the reaper already booked the estimate provisionally; the run's cost will
+    // use the deterministic per-run fallback. Diagnostic only — the run is fine.
+    console.error(`[exa] run ${id} created but its reservation no longer exists; cost will use the per-run fallback booking`);
   }
   return run;
 }

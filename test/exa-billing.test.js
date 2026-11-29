@@ -295,7 +295,7 @@ test("agent: a reaped reservation is reconciled with the actual cost, not booked
   assert.equal(st.spend.exaEstimated, 0.4, "the estimate subset tracks the corrected amount");
   assert.equal(st.agentLedger[resId].status, "reconciled");
   assert.equal(st.agentLedger[resId].actual, 0.4);
-  assert.equal(b.settleAgent("exa", resId, 0.4, { estimated: true }), false, "a duplicate settle is a no-op");
+  assert.equal(b.settleAgent("exa", resId, 0.4, { estimated: true }), "deduped", "a duplicate settle is a no-op");
   st = stateOf();
   assert.equal(st.spend.exa, 0.4, "repeating the settle never moves the ledger");
 });
@@ -471,4 +471,167 @@ test("agent: maxDurationSeconds is accepted only with the ultra effort", async (
     );
     assert.equal(env.calls.length, 0);
   }
+});
+
+// ── 8. HTTP 200 then body failure: an uncertain outcome that holds budget ──
+
+function ok200WithBrokenBody(kind) {
+  return {
+    ok: true,
+    status: 200,
+    headers: new Map(),
+    text: async () => '{"id":',
+    json: async () => {
+      if (kind === "truncated") throw new SyntaxError("Unexpected end of JSON input");
+      if (kind === "malformed") throw new SyntaxError("Unexpected token < in JSON at position 0");
+      throw new Error("socket error while reading response body");
+    },
+  };
+}
+
+test("agent create: HTTP 200 + a truncated body is UNCERTAIN — no second POST, budget held", async () => {
+  env = setup({ exa: { keys: ["e-1", "e-2"] }, tavily: {} }, (call) =>
+    call.url === CREATE_URL ? ok200WithBrokenBody("truncated") : ok({})
+  );
+  const { exaAgentCreate } = exaClient();
+  await assert.rejects(exaAgentCreate({ query: "q", effort: "low" }), /result unknown/i);
+  assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "the uncertain POST was not re-sent under the second key");
+  const res = Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa");
+  assert.equal(res.length, 1, "the reservation is HELD, not released");
+  assert.equal(res[0].runId, undefined, "no run id was invented from the broken body");
+  assert.equal(stateOf().spend.exa, 0, "nothing is booked until the outcome is known");
+});
+
+test("agent create: HTTP 200 + a malformed JSON body is UNCERTAIN — budget held", async () => {
+  env = setup({ exa: { keys: ["e-1", "e-2"] }, tavily: {} }, (call) =>
+    call.url === CREATE_URL ? ok200WithBrokenBody("malformed") : ok({})
+  );
+  const { exaAgentCreate } = exaClient();
+  await assert.rejects(exaAgentCreate({ query: "q", effort: "low" }), /result unknown/i);
+  assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "no blind retry");
+  assert.equal(Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa").length, 1, "budget held");
+});
+
+test("agent create: HTTP 200 + a body read error is UNCERTAIN — budget held", async () => {
+  env = setup({ exa: { keys: ["e-1", "e-2"] }, tavily: {} }, (call) =>
+    call.url === CREATE_URL ? ok200WithBrokenBody("read-error") : ok({})
+  );
+  const { exaAgentCreate } = exaClient();
+  await assert.rejects(exaAgentCreate({ query: "q", effort: "low" }), /result unknown/i);
+  assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "no blind retry");
+  assert.equal(Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa").length, 1, "budget held");
+});
+
+test("agent create: HTTP 200 with a valid body but no run id is UNCERTAIN — budget held, no fake id", async () => {
+  env = setup({ exa: { keys: ["e-1", "e-2"] }, tavily: {} }, (call) =>
+    call.url === CREATE_URL ? ok({ status: "queued" }) : ok({})
+  );
+  const { exaAgentCreate } = exaClient();
+  await assert.rejects(exaAgentCreate({ query: "q", effort: "low" }), /no run id/i);
+  assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "no second POST");
+  const res = Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa");
+  assert.equal(res.length, 1, "the reservation stays pending (the reaper books the estimate when it lapses)");
+  assert.equal(stateOf().spend.exa, 0, "nothing booked or released yet");
+});
+
+// ── 9. Stale local mapping after the shared association is pruned ──────
+
+/** Drop the shared reservation + ledger for the env (simulates the >3-day retention prune). */
+function pruneShared(env) {
+  const f = path.join(path.dirname(env.cfgFile), "web-access-state.json");
+  const st = JSON.parse(fs.readFileSync(f, "utf-8"));
+  st.reservations = {};
+  delete st.agentLedger;
+  fs.writeFileSync(f, JSON.stringify(st));
+}
+
+test("agent: a stale local mapping after the shared association is pruned falls back to the per-run key", async () => {
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 10 }, tavily: {} }, (call) => {
+    if (call.url === CREATE_URL) return ok({ id: "r-stale", status: "queued" });
+    return ok({ id: "r-stale", status: "completed", costDollars: { total: 0.42 } });
+  });
+  const { exaAgentCreate, exaAgentGet } = exaClient();
+  await exaAgentCreate({ query: "q", effort: "low" }); // the local map now holds r-stale → resId
+  pruneShared(env); // reservation + ledger gone; the process stays alive
+  await exaAgentGet("r-stale"); // terminal observed with the stale local mapping
+  let st = stateOf();
+  assert.equal(st.spend.exa, 0.42, "the actual cost was booked via the per-run key despite the stale local map");
+  assert.equal(st.agentLedger["run:r-stale"]?.status, "settled", "the fallback left its dedupe marker");
+  await exaAgentGet("r-stale"); // a second completion notice
+  st = stateOf();
+  assert.equal(st.spend.exa, 0.42, "the fallback booking is idempotent across notices");
+});
+
+test("agent: a cost-less terminal run with a pruned association books nothing, without error", async () => {
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 10 }, tavily: {} }, (call) => {
+    if (call.url === CREATE_URL) return ok({ id: "r-empty", status: "queued" });
+    return ok({ id: "r-empty", status: "completed", output: { text: "done" } }); // no costDollars
+  });
+  const { exaAgentCreate, exaAgentGet } = exaClient();
+  await exaAgentCreate({ query: "q", effort: "low" });
+  pruneShared(env);
+  await exaAgentGet("r-empty");
+  assert.equal(stateOf().spend.exa, 0, "nothing to book: no cost and no association");
+  await exaAgentGet("r-empty"); // still fine
+  assert.equal(stateOf().spend.exa, 0);
+});
+
+test("agent: a failed fallback write stays retryable; the next observe books the cost", async () => {
+  env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 10 }, tavily: {} }, (call) => {
+    if (call.url === CREATE_URL) return ok({ id: "r-fb", status: "queued" });
+    return ok({ id: "r-fb", status: "completed", costDollars: { total: 0.42 } });
+  });
+  const { exaAgentCreate, exaAgentGet } = exaClient();
+  const b = require(path.join(ROOT, "budget.js"));
+  await exaAgentCreate({ query: "q", effort: "low" });
+  pruneShared(env);
+  const origRecord = b.recordAgentActual;
+  let recCalls = 0;
+  b.recordAgentActual = (...a) => {
+    recCalls++;
+    if (recCalls === 1) throw new Error("state lock busy (injected)");
+    return origRecord(...a);
+  };
+  await exaAgentGet("r-fb"); // the fallback throws → the local mapping and retry stay open
+  assert.equal(stateOf().spend.exa, 0, "the failed fallback booked nothing and did not close the dedupe");
+  b.recordAgentActual = origRecord;
+  await exaAgentGet("r-fb"); // second observe: the stale local map still routes to the fallback
+  assert.equal(stateOf().spend.exa, 0.42, "the retried fallback booked the actual exactly once");
+  await exaAgentGet("r-fb");
+  assert.equal(stateOf().spend.exa, 0.42, "subsequent notices dedupe");
+});
+
+// ── 10. attachRun: association persistence is checked, retried, reported ─
+
+test("agent: an attachRun lock failure is retried — one create, association lands", async () => {
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, researchHandler());
+  const { exaAgentCreate } = exaClient();
+  const b = require(path.join(ROOT, "budget.js"));
+  const origAttach = b.attachRun;
+  let attachCalls = 0;
+  b.attachRun = (...a) => {
+    attachCalls++;
+    if (attachCalls === 1) throw new Error("state lock busy (injected)");
+    return origAttach(...a);
+  };
+  const run = await exaAgentCreate({ query: "q", effort: "low" });
+  assert.equal(run.id, "r-wire", "the create itself succeeded exactly once");
+  assert.equal(attachCalls, 2, "the association write was retried for the same runId");
+  const res = Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa");
+  assert.equal(res.length, 1, "exactly one reservation");
+  assert.equal(res[0].runId, "r-wire", "the association finally persisted");
+  assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "the create POST was sent exactly once");
+});
+
+test("agent: a persistent attachRun failure reports the association error without re-creating", async () => {
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, researchHandler());
+  const { exaAgentCreate } = exaClient();
+  const b = require(path.join(ROOT, "budget.js"));
+  b.attachRun = () => {
+    throw new Error("state lock busy (persistent)");
+  };
+  await assert.rejects(exaAgentCreate({ query: "q", effort: "low" }), /could not be persisted/);
+  assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "no second create POST after the association failure");
+  assert.equal(Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa").length, 1, "the reservation stays held");
+  assert.equal(stateOf().spend.exa, 0, "nothing was booked or released");
 });

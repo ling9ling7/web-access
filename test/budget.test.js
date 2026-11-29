@@ -194,7 +194,7 @@ test("agent: a pending reservation that crosses a UTC day is carried, not droppe
   assert.ok(b.settleAgent("exa", resId, 0.42, { estimated: true }), "the actual cost settles across the day");
   const st = stateOf(env);
   assert.equal(st.spend.exa, 0.42, "the cost landed in TODAY's spend, not lost at rollover");
-  assert.equal(b.settleAgent("exa", resId, 0.42, { estimated: true }), false, "a duplicate cross-day settle is a no-op");
+  assert.equal(b.settleAgent("exa", resId, 0.42, { estimated: true }), "deduped", "a duplicate cross-day settle is a no-op");
   assert.equal(stateOf(env).spend.exa, 0.42, "still booked exactly once");
 });
 
@@ -219,7 +219,7 @@ test("agent: settling a previous-day reaped-estimate books the full actual, neve
   const st = stateOf(env);
   assert.equal(st.spend.exa, 0.42, "the full actual is booked into the new day (no cross-day negative delta)");
   assert.equal(st.agentLedger["res-xd"].status, "reconciled");
-  assert.equal(b.settleAgent("exa", "res-xd", 0.42, { estimated: true }), false, "duplicate cross-day settle is a no-op");
+  assert.equal(b.settleAgent("exa", "res-xd", 0.42, { estimated: true }), "deduped", "duplicate cross-day settle is a no-op");
   assert.equal(stateOf(env).spend.exa, 0.42);
 });
 
