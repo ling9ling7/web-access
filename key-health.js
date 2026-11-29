@@ -97,30 +97,52 @@ function readStateFile() {
  * finds the lock waits (up to ~3s) and, if it is stale (holder died / too
  * old), takes it over. If it still cannot acquire it, it proceeds unlocked
  * rather than deadlock — for a local tool that is safer than hanging.
+ *
+ * Lock file carries { pid, at, token } in a single write, so it never sits
+ * in an empty state long enough for a waiter to mistake init for a dead
+ * holder. Release is fenced on the token: a holder whose lock was broken
+ * over by a waiter cannot delete the lock a new holder has since taken.
  */
 const _lockSAB = typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new SharedArrayBuffer(4)) : null;
 const syncSleep = (ms) => {
   if (_lockSAB) Atomics.wait(_lockSAB, 0, 0, ms);
 };
-const LOCK_STALE_MS = 15000;
+const LOCK_WAIT_MS = 3000; // give up waiting after this (proceed unlocked rather than hang)
+const LOCK_STALE_MS = 15000; // a lock whose meta is older than this was left by a dead holder
+const LOCK_EMPTY_GRACE_MS = 2000; // an unreadable lock is only broken if it has persisted this long
+const LOCK_RETRY_CODES = new Set(["EACCES", "EPERM", "EAGAIN", "EINTR", "EBUSY"]);
 
 function acquireStateLock(file) {
   const lp = `${file}.lock`;
-  const deadline = Date.now() + 3000;
+  const token = crypto.randomBytes(8).toString("hex");
+  const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
     try {
-      const fd = fs.openSync(lp, "wx");
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
-      fs.closeSync(fd);
-      return lp;
+      // Create the lock and its meta in one call so the file never exists
+      // empty in steady state.
+      fs.writeFileSync(lp, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { flag: "wx", mode: 0o600 });
+      return { lp, token };
     } catch (err) {
-      if (err.code !== "EEXIST") return null; // cannot lock — proceed unlocked
-      let stale;
+      if (err.code !== "EEXIST") {
+        // Transient failure (antivirus scan, busy file): back off briefly and
+        // retry within the deadline instead of silently proceeding unlocked.
+        if (!LOCK_RETRY_CODES.has(err.code) || Date.now() >= deadline) return null;
+        syncSleep(20);
+        continue;
+      }
+      let meta = null;
+      let mtime = -1;
       try {
-        const meta = JSON.parse(fs.readFileSync(lp, "utf-8"));
+        mtime = fs.statSync(lp).mtimeMs;
+        meta = JSON.parse(fs.readFileSync(lp, "utf-8"));
+      } catch {}
+      let stale;
+      if (meta && Number.isFinite(Number(meta.at))) {
         stale = Date.now() - Number(meta.at) > LOCK_STALE_MS;
-      } catch {
-        stale = true; // unreadable lock — treat as stale
+      } else {
+        // Unreadable/empty lock: only break it if it has persisted — a fresh
+        // one belongs to a holder that is still writing its meta.
+        stale = mtime >= 0 && Date.now() - mtime > LOCK_EMPTY_GRACE_MS;
       }
       if (stale) {
         try {
@@ -134,24 +156,27 @@ function acquireStateLock(file) {
   }
 }
 
-function releaseStateLock(lp) {
-  if (lp) {
-    try {
-      fs.unlinkSync(lp);
-    } catch {}
-  }
+function releaseStateLock(handle) {
+  if (!handle) return;
+  try {
+    // Fenced release: only remove the lock we still hold.
+    const meta = JSON.parse(fs.readFileSync(handle.lp, "utf-8"));
+    if (meta && meta.token === handle.token) fs.unlinkSync(handle.lp);
+  } catch {}
 }
 
 /** Atomically rewrite the state file under a cross-process lock; keeps other sections. */
 function updateStateFile(mutate) {
   const file = stateFile();
   if (!file) return false;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  } catch {}
   const lock = acquireStateLock(file);
   try {
     const data = readStateFile() || {};
     mutate(data);
     data.version = 1;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, file);
