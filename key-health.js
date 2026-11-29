@@ -103,13 +103,13 @@ function readStateFile() {
  *   - unreadable lock meta → break only after the corrupt window (30 s; a
  *     real holder writes the lock file in microseconds).
  *
- * Fence protocol (what makes ANY break safe): every acquisition CLAIMS the
- * next value of the state file's monotonic fenceSeq (a durable write under
- * the freshly taken lock) and records it in the lock meta. A commit is
- * accepted only while its claimed fence is still the newest on disk — so a
- * broken-over old holder that later resumes finds its fence superseded and
- * its commit is refused (fence violation), not silently clobbering the new
- * owner's data.
+ * Fence protocol (what makes ANY break safe): the state file carries a
+ * monotonic fenceSeq. Every acquisition READS the current value under the
+ * lock it just took; a commit advances the fence by one and is accepted
+ * only while no commit has advanced it past the value seen at acquisition —
+ * so a broken-over old holder that later resumes finds the fence superseded
+ * and its commit is refused (fence violation), not silently clobbering the
+ * new owner's data.
  *
  * WEB_ACCESS_LOCK_WAIT_MS / _STALE_MS / _ABS_STALE_MS / _CORRUPT_MS
  * override the limits (used by tests to exercise the paths without waiting).
@@ -151,42 +151,30 @@ function acquireStateLock(file) {
   const deadline = Date.now() + waitMs;
   for (;;) {
     try {
-      // Create the lock file, then CLAIM a fence number: while holding the
-      // lock, bump the state file's monotonic fenceSeq and record it in the
-      // lock meta. A committer must still see its own fence on disk, so a
-      // broken-over old holder's late commit is refused (see
-      // updateStateFile). The claim doubles as a durable write, so the
-      // state file exists from the first lock onward.
+      // Create the lock, then READ the state file's fence number under the
+      // lock we now hold (read-only: the fence is advanced by COMMITS, not
+      // by acquisitions — bumping it here would let a later acquirer's
+      // fence supersede an earlier acquirer's not-yet-committed write and
+      // make the commit guard falsely refuse it).
       fs.writeFileSync(lp, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { flag: "wx", mode: 0o600 });
       sweepStaleLockFiles(file);
-      let data = normalizeState(null);
-      let fileExists = false;
-      try {
-        data = normalizeState(JSON.parse(fs.readFileSync(file, "utf-8")));
-        fileExists = true;
-      } catch (e) {
-        // A corrupt state file is quarantined before the claim rewrites it.
-        if (e.code === "ENOENT") {
-          fileExists = false;
-        } else {
-          const q = `${file}.corrupt-${Date.now()}`;
-          try {
-            fs.renameSync(file, q);
-            console.error(`[web-access] state file ${file} is corrupt (${e.message}); quarantined to ${q}`);
-          } catch {
-            try {
-              fs.unlinkSync(file);
-            } catch {}
-          }
-          fileExists = true;
-        }
-      }
       let fence = 0;
-      if (fileExists) {
-        fence = Number(data.fenceSeq) + 1; // claim under the lock we hold
-        data.fenceSeq = fence;
-        data.version = STATE_VERSION;
-        writeStateFileLocked(file, data);
+      for (;;) {
+        try {
+          fence = Number(normalizeState(JSON.parse(fs.readFileSync(file, "utf-8"))).fenceSeq) || 0;
+          break;
+        } catch (e) {
+          if (e.code === "ENOENT" || e instanceof SyntaxError) {
+            fence = 0; // no file / corrupt: the commit path quarantines & rewrites
+            break;
+          }
+          // transient I/O (sharing violation, AV lock): retry in place —
+          // never re-enter the loop, which would spin on OUR OWN lock
+          if (!LOCK_RETRY_CODES.has(e.code) || Date.now() >= deadline) {
+            throw new StateLockError(`fence read failed for ${file}: ${e.code || "?"} ${e.message}`, { cause: e });
+          }
+          syncSleep(20);
+        }
       }
       // Record the fence in the lock meta (best effort; the stale check
       // only needs pid/at, which are already in the file).
@@ -318,7 +306,25 @@ function writeStateFileLocked(file, data) {
       } catch {}
     }
   }
-  fs.renameSync(tmp, file);
+  // On Windows the rename can hit a sharing violation while another process
+  // momentarily holds the target open (synchronous reads finish in
+  // microseconds, but antivirus scans widen the window). Bounded retry:
+  // we hold the lock, so no competing WRITER can exist — only readers.
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (err) {
+      if (!LOCK_RETRY_CODES.has(err.code) || Date.now() >= deadline) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {}
+        throw new Error(`could not save state ${file}: ${err.code || "?"} ${err.message}`);
+      }
+      syncSleep(25);
+    }
+  }
 }
 
 /** Normalize loaded state (old files / v1 without the new sections). */
@@ -345,7 +351,13 @@ function updateStateFile(mutate) {
     let raw = "";
     try {
       raw = fs.readFileSync(file, "utf-8");
-    } catch {}
+    } catch (e) {
+      if (e.code !== "ENOENT") {
+        // transient I/O on the read: retry the whole operation, never treat
+        // a busy file as empty
+        throw new StateLockError(`state read failed for ${file}: ${e.code || "?"} ${e.message}`, { cause: e });
+      }
+    }
     if (raw.trim()) {
       try {
         data = normalizeState(JSON.parse(raw));
@@ -364,21 +376,36 @@ function updateStateFile(mutate) {
     }
     mutate(data);
     data.version = STATE_VERSION;
-    // Commit guard: my claimed fence must still be the newest one on disk.
-    // If a newer claim landed while I was inside my critical section (my
-    // lock was broken over), the on-disk fence advanced past mine — refuse.
-    let diskFence = -1;
+    // Commit guard: re-read the on-disk fence. It must not have advanced
+    // past the one observed at acquisition — if it did, our lock was
+    // broken over and a new owner already committed; refuse to clobber.
+    let diskFence = 0;
     try {
-      diskFence = Number(normalizeState(JSON.parse(fs.readFileSync(file, "utf-8"))).fenceSeq);
-    } catch {}
+      diskFence = Number(normalizeState(JSON.parse(fs.readFileSync(file, "utf-8"))).fenceSeq) || 0;
+    } catch (e) {
+      if (e instanceof SyntaxError) diskFence = 0; // corrupt (will be quarantined below on re-read)
+      else if (e.code !== "ENOENT" && LOCK_RETRY_CODES.has(e.code)) {
+        throw new StateLockError(`fence verify read failed for ${file}: ${e.code || "?"} ${e.message}`, { cause: e });
+      }
+      // ENOENT: no commit happened since we read the fence — safe
+    }
     if (diskFence > lock.fence) {
       throw new StateLockError(
         `fence violation on ${file}: my fence ${lock.fence} was claimed past (disk is at ${diskFence}) — ownership was taken over, commit refused`
       );
     }
-    data.fenceSeq = lock.fence;
+    data.fenceSeq = lock.fence + 1; // advance the fence with the commit
     writeStateFileLocked(file, data);
     return true;
+  } catch (err) {
+    // Only filesystem I/O failures (they carry an err.code) are logged and
+    // swallowed: the remaining callers are fire-and-forget bookkeeping.
+    // Everything else propagates — a fence violation, a caller-side error
+    // thrown inside mutate (e.g. BudgetError), or a failed final write
+    // must never look like a success.
+    if (err instanceof StateLockError || err.code === undefined) throw err;
+    console.error(`[web-access] Could not save state: ${err.message}`);
+    return false;
   } finally {
     releaseStateLock(lock);
   }

@@ -180,13 +180,15 @@ function reapReservations(data, now) {
     }
     const ttl = Number(r.ttl);
     const limit = Number.isFinite(ttl) && ttl > 0 ? ttl : (Number(r.at) || now) + DEFAULT_RES_TTL_MS;
-    // Keep only while the owner still exists AND the window is open. A dead
-    // owner is reaped at once (booked at estimate — its cost is unknown,
-    // never zero). A live-but-reused pid (unverifiable off-Linux) or an
-    // orphaned live request is bounded by its own TTL, which is always at
-    // least the in-flight request duration, so in-flight requests are never
-    // released by a mere timeout.
-    if (ownerAlive(r, now) && now <= limit) continue;
+    // Keep only while the window is open AND the owner is still plausibly
+    // there. Out of the window → reap at the estimate no matter what (a
+    // late settle of the same reservation id is still possible and is then
+    // handled conservatively by the settled-dedupe list; an orphaned
+    // record must never occupy the budget forever, e.g. behind a
+    // live-reused pid that can't be told apart on Windows). Inside the
+    // window but the owner is provably gone (ESRCH, or a /proc start-time
+    // mismatch on Linux) → reap early, booking the estimate.
+    if (now <= limit && ownerAlive(r, now)) continue;
     const est = Number(r.est) || 0;
     s[r.provider] = round6((s[r.provider] || 0) + est);
     s[`${r.provider}Estimated`] = round6((s[`${r.provider}Estimated`] || 0) + est); // booked as an estimate

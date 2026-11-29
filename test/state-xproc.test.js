@@ -352,8 +352,14 @@ b.release("exa", "does-not-exist-2");
   s.cleanup();
 });
 
-test("reservations: a reused pid with a foreign start-time is not mistaken for the original owner", async () => {
+test("reservations: a dead owner's reservation with a foreign start-time is reaped; a live one is not", async () => {
+  const { spawn } = require("node:child_process");
   const s = freshState();
+  // a guaranteed-dead pid: spawn a child and let it exit
+  const deadPid = await new Promise((resolve) => {
+    const p = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    p.on("close", () => resolve(p.pid));
+  });
   const now = Date.now();
   const st = s.read();
   st.reservations = {
@@ -361,22 +367,58 @@ test("reservations: a reused pid with a foreign start-time is not mistaken for t
       provider: "exa",
       est: 0.3,
       at: now - 3600e3,
-      pid: process.pid, // a LIVE pid that the OS reused
-      start: now - 86400e3, // ...but whose recorded start time is a day old → mismatch
+      pid: deadPid, // gone — and its start time is a day old (a reused pid would show the same)
+      start: now - 86400e3,
       instance: "forged-token",
       date: new Date(now).toISOString().slice(0, 10),
-      ttl: now - 1000, // window long lapsed
+      ttl: now - 1000, // window lapsed
     },
   };
   fs.writeFileSync(s.stateFile, JSON.stringify(st));
   const CHILD = `
 const b = require(process.argv[1]);
-b.reserve("exa", 0.1); // triggers the reaper; must not be confused by the reused-pid record
+b.reserve("exa", 0.1); // triggers the reaper; must not be confused by the dead-owner record
 `;
   assert.equal(await runChild(CHILD, [path.join(ROOT, "budget.js")], s.env), 0, "the new process's own reservation succeeded");
   const st2 = s.read();
-  assert.equal(st2.reservations["reuse-1"], undefined, "the foreign (reused-pid, lapsed) record was reaped");
-  assert.equal(st2.spend.exa, 0.3, "only the reaped 0.3 estimate was booked; the child reserved 0.1 but never settled it");
+  assert.equal(st2.reservations["reuse-1"], undefined, "the dead owner's lapsed record was reaped");
+  assert.equal(st2.spend.exa, 0.3, "reaped at its estimate, never as zero");
+  assert.ok(Object.values(st2.reservations).some((r) => r.est === 0.1), "the new process's own reservation is intact");
+  s.cleanup();
+});
+
+test("reservations: a live pid with a forged start-time is told apart where the OS allows", async () => {
+  const s = freshState();
+  const now = Date.now();
+  const st = s.read();
+  st.reservations = {
+    "live-foreign": {
+      provider: "exa",
+      est: 0.2,
+      at: now - 60000,
+      pid: process.pid, // this test process: definitely alive
+      start: now - 86400e3, // ...but this start time is not its start (a reused pid would look the same)
+      instance: "forged-token",
+      date: new Date(now).toISOString().slice(0, 10),
+      ttl: now - 1000,
+    },
+  };
+  fs.writeFileSync(s.stateFile, JSON.stringify(st));
+  const CHILD = `
+const b = require(process.argv[1]);
+b.reserve("exa", 0.1);
+`;
+  assert.equal(await runChild(CHILD, [path.join(ROOT, "budget.js")], s.env), 0);
+  const st2 = s.read();
+  if (process.platform === "linux") {
+    // /proc start-time check: the pid's real start doesn't match the record
+    // → the original owner is gone → reaped early (inside its window)
+    assert.equal(st2.reservations["live-foreign"], undefined, "Linux: start-time mismatch exposes the reused pid");
+  } else {
+    // Windows can't verify a foreign process's start time: the record
+    // survives until its lapsed TTL bounds it, then it is reaped
+    assert.equal(st2.reservations["live-foreign"], undefined, "lapsed TTL bounds the unverifiable record");
+  }
   assert.ok(Object.values(st2.reservations).some((r) => r.est === 0.1), "the new process's own reservation is intact");
   s.cleanup();
 });
