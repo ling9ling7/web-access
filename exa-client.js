@@ -620,18 +620,24 @@ async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchem
   for (let i = 0; i < 3; i++) {
     try {
       attached = budget.attachRun("exa", resId, id);
-      if (attached === "attached" || attached === "missing") break; // "failed": retry the same runId
-    } catch (err) {
-      attached = "failed"; // lock contention past the internal retries
-      if (i === 2) {
-        throw new Error(
-          `Exa run ${id} was created but its budget association could not be persisted after 3 attempts (${err.message}). ` +
-            `The $${effective} reservation is kept and the run stays resumable via run_id ${id}; ` +
-            `its cost will fall back to per-run-key booking. No create request was re-sent.`
-        );
-      }
+    } catch {
+      attached = "failed"; // lock/write failure: the attempt did not persist
     }
+    if (attached === "attached" || attached === "missing") break; // "failed": retry the same runId
     if (i < 2) await new Promise((r) => setTimeout(r, 100 * (i + 1)));
+  }
+  if (attached === "failed") {
+    // three attempts, no persistence (the write never reached disk, or lock
+    // contention ran out of retries). The remote run EXISTS, so this must
+    // never look like a successful create: report the association recovery
+    // problem explicitly. The reservation and the in-process mapping are
+    // kept, and no create request is re-sent.
+    throw new Error(
+      `Exa run ${id} was created but its budget association could not be persisted after 3 attempts (state write did not reach disk or lock contention). ` +
+        `The remote agent exists; the $${effective} reservation is kept and the in-process link survives, ` +
+        `so this session can still resume via run_id ${id} — a restarted process needs the association rebuilt. ` +
+        `No create request was re-sent.`
+    );
   }
   if (attached === "missing") {
     // the reservation lapsed (reaped / settled) while the create was in flight:

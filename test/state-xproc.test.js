@@ -668,3 +668,47 @@ b.recordAgentActual("exa", "run-xp", 0.3, { estimated: true });
   assert.equal(st.agentLedger["run:run-xp"].status, "settled", "the per-run dedupe marker landed");
   s.cleanup();
 });
+
+test("agent: after persistent attach failures, the recovered association is readable by a new process", async () => {
+  const s = freshState({ exa: { dailyBudgetUsd: 10, keys: ["e-x"] } });
+  const CREATE = `
+global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ id: "run-rec", status: "queued" }), text: async () => "{}", headers: new Map() });
+const b = require(process.argv[1]);
+const ec = require(process.argv[2]);
+b.attachRun = () => "failed"; // persistent persistence failure (no exception)
+(async () => {
+  try {
+    await ec.exaAgentCreate({ query: "q", effort: "low" });
+    process.exit(2); // a silent success here would be the bug
+  } catch (e) {
+    if (!/could not be persisted/.test(String(e.message))) process.exit(3);
+    process.exit(0); // the association-recovery error, exactly as specified
+  }
+})();
+`;
+  assert.equal(
+    await runChild(CREATE, [path.join(ROOT, "budget.js"), path.join(ROOT, "exa-client.js")], s.env),
+    0,
+    "the create succeeded once, and the association failure surfaced as the recovery error"
+  );
+  // recovery at the state level (no HTTP involved): rebuild the association
+  const RECOVER = `
+const fs = require("fs");
+const b = require(process.argv[1]);
+const st = JSON.parse(fs.readFileSync(process.env.WEB_ACCESS_STATE_FILE, "utf-8"));
+const resId = Object.keys(st.reservations || {}).find((k) => (st.reservations[k] || {}).provider === "exa");
+if (!resId) process.exit(1); // the reservation must still be pending
+if (b.attachRun("exa", resId, "run-rec") !== "attached") process.exit(1);
+`;
+  assert.equal(await runChild(RECOVER, [path.join(ROOT, "budget.js")], s.env), 0, "the association was rebuilt into the shared state");
+  const VERIFY = `
+const b = require(process.argv[1]);
+const link = b.agentReservationFor("exa", "run-rec");
+if (!link || !link.resId) process.exit(1); // a brand-new process must find the association
+`;
+  assert.equal(await runChild(VERIFY, [path.join(ROOT, "budget.js")], s.env), 0, "a new process reads the association from the shared state");
+  // no second remote create: the RECOVER/VERIFY children touch only budget.js
+  // (no fetch at all); the CREATE child sent exactly one POST before failing the attach
+  assert.equal(Object.values(s.read().reservations || {}).filter((r) => r.provider === "exa").length, 1, "one reservation, association now linked");
+  s.cleanup();
+});

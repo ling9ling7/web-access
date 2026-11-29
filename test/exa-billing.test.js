@@ -623,15 +623,60 @@ test("agent: an attachRun lock failure is retried — one create, association la
   assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "the create POST was sent exactly once");
 });
 
-test("agent: a persistent attachRun failure reports the association error without re-creating", async () => {
+test("agent: three 'failed' attachRun returns end in the association-recovery error, never a silent success", async () => {
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, (call) => {
+    if (call.url === CREATE_URL) return ok({ id: "r-wire", status: "queued" });
+    return ok({ id: "r-wire", status: "completed", costDollars: { total: 0.42 } });
+  });
+  const { exaAgentCreate, exaAgentGet } = exaClient();
+  const b = require(path.join(ROOT, "budget.js"));
+  let attachCalls = 0;
+  b.attachRun = () => {
+    attachCalls++;
+    return "failed"; // the write never reaches disk, no exception
+  };
+  await assert.rejects(exaAgentCreate({ query: "q", effort: "low" }), /could not be persisted/, "exhausted 'failed' retries must not look like success");
+  assert.equal(attachCalls, 3, "exactly three persistence attempts");
+  assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "the create POST was sent exactly once");
+  const res = Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa");
+  assert.equal(res.length, 1, "the original reservation is still pending");
+  assert.equal(stateOf().spend.exa, 0, "nothing was released or booked");
+  // the in-process mapping survived the failure: a terminal observe still
+  // routes through it and settles from the original reservation
+  await exaAgentGet("r-wire");
+  assert.equal(stateOf().spend.exa, 0.42, "the kept _agentReserved mapping settled the cost from the original reservation");
+});
+
+test("agent: failed/failed/attached lands the association on the third attempt", async () => {
   env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, researchHandler());
   const { exaAgentCreate } = exaClient();
   const b = require(path.join(ROOT, "budget.js"));
-  b.attachRun = () => {
-    throw new Error("state lock busy (persistent)");
+  const origAttach = b.attachRun;
+  let attachCalls = 0;
+  b.attachRun = (...a) => {
+    attachCalls++;
+    if (attachCalls < 3) return "failed";
+    return origAttach(...a);
   };
-  await assert.rejects(exaAgentCreate({ query: "q", effort: "low" }), /could not be persisted/);
-  assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "no second create POST after the association failure");
-  assert.equal(Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa").length, 1, "the reservation stays held");
-  assert.equal(stateOf().spend.exa, 0, "nothing was booked or released");
+  const run = await exaAgentCreate({ query: "q", effort: "low" }); // returns normally on the third attempt
+  assert.equal(run.id, "r-wire", "the agent info is returned once the association lands");
+  assert.equal(attachCalls, 3, "failed, failed, attached");
+  assert.equal(env.calls.filter((c) => c.url === CREATE_URL).length, 1, "one remote create only");
+  const res = Object.values(stateOf().reservations || {}).filter((r) => r.provider === "exa");
+  assert.equal(res.length, 1, "the budget was reserved exactly once");
+  assert.equal(res[0].runId, "r-wire", "the association finally persisted");
+});
+
+test("agent: a first-attempt 'attached' skips all retries", async () => {
+  env = setup({ exa: { keys: ["e-1"] }, tavily: {} }, researchHandler());
+  const { exaAgentCreate } = exaClient();
+  const b = require(path.join(ROOT, "budget.js"));
+  let attachCalls = 0;
+  b.attachRun = () => {
+    attachCalls++;
+    return "attached";
+  };
+  const run = await exaAgentCreate({ query: "q", effort: "low" });
+  assert.equal(run.id, "r-wire", "the run is returned normally");
+  assert.equal(attachCalls, 1, "no redundant retries after success");
 });
