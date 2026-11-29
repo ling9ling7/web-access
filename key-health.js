@@ -92,22 +92,75 @@ function readStateFile() {
   }
 }
 
-/** Atomically rewrite the state file with mutate(data); keeps other sections. */
+/**
+ * Best-effort cross-process lock on the state file. A second process that
+ * finds the lock waits (up to ~3s) and, if it is stale (holder died / too
+ * old), takes it over. If it still cannot acquire it, it proceeds unlocked
+ * rather than deadlock — for a local tool that is safer than hanging.
+ */
+const _lockSAB = typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+const syncSleep = (ms) => {
+  if (_lockSAB) Atomics.wait(_lockSAB, 0, 0, ms);
+};
+const LOCK_STALE_MS = 15000;
+
+function acquireStateLock(file) {
+  const lp = `${file}.lock`;
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lp, "wx");
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      fs.closeSync(fd);
+      return lp;
+    } catch (err) {
+      if (err.code !== "EEXIST") return null; // cannot lock — proceed unlocked
+      let stale;
+      try {
+        const meta = JSON.parse(fs.readFileSync(lp, "utf-8"));
+        stale = Date.now() - Number(meta.at) > LOCK_STALE_MS;
+      } catch {
+        stale = true; // unreadable lock — treat as stale
+      }
+      if (stale) {
+        try {
+          fs.unlinkSync(lp);
+        } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) return null;
+      syncSleep(20);
+    }
+  }
+}
+
+function releaseStateLock(lp) {
+  if (lp) {
+    try {
+      fs.unlinkSync(lp);
+    } catch {}
+  }
+}
+
+/** Atomically rewrite the state file under a cross-process lock; keeps other sections. */
 function updateStateFile(mutate) {
   const file = stateFile();
   if (!file) return false;
+  const lock = acquireStateLock(file);
   try {
     const data = readStateFile() || {};
     mutate(data);
     data.version = 1;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, file);
     return true;
   } catch (err) {
     console.error(`[web-access] Could not save state to ${file}: ${err.message}`);
     return false;
+  } finally {
+    releaseStateLock(lock);
   }
 }
 

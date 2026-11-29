@@ -276,6 +276,93 @@ test("github_read: README, directory listing, file with find", async () => {
   }
 });
 
+test("github_read: path cannot traverse outside the repository", async () => {
+  process.env.GITHUB_TOKEN = "test-token";
+  try {
+    env = setup({}, (c) =>
+      c.url.includes("/contents/src") ? ok([{ name: "b.js", path: "src/b.js", type: "file", size: 10 }]) : fail(404)
+    );
+    const bad = ["../other/contents/x", "../../a/b/contents/.env", "src/../../../y", "src\\..\\secret"];
+    for (const p of bad) {
+      await assert.rejects(env.tools.dispatchTool("github_read", { repo: "o/r", path: p }), /inside the repository|backslash|control characters|repository-relative|empty segment/, p);
+    }
+    // a benign in-repo path still works
+    assert.match(
+      await env.tools.dispatchTool("github_read", { repo: "o/r", path: "src" }),
+      /entries|src/
+    );
+  } finally {
+    delete process.env.GITHUB_TOKEN;
+  }
+});
+
+test("cache: github_read results are never written to the persistent cache", async () => {
+  const fs = require("node:fs");
+  env = setup({ cachePersist: true, cacheTtlSeconds: 600 }, () => ok({}));
+  const cacheMod = require("../cache.js");
+  await cacheMod.cached("github_read", { repo: "o/r" }, async () => "private repo content");
+  await cacheMod.cached("web_search", { query: "q" }, async () => "public search result");
+  cacheMod.saveToDisk();
+  const file = env.cfgFile.replace(/web-access\.json$/, "web-access-cache.json");
+  const onDisk = JSON.parse(fs.readFileSync(file, "utf-8")).entries;
+  assert.ok(Object.keys(onDisk).some((k) => k.startsWith("web_search:")), "web_search is persisted");
+  assert.ok(!Object.keys(onDisk).some((k) => k.startsWith("github_read:")), "github_read must NOT be persisted");
+});
+
+test("github_read: raw file download is capped at 5 MB", async () => {
+  process.env.GITHUB_TOKEN = "test-token";
+  const CONTENTS = { type: "file", download_url: "https://raw.example/big.bin" };
+  const contents = () => (c) => (c.url.includes("/contents/big.bin") ? ok(CONTENTS) : fail(404));
+  try {
+    // (a) declared Content-Length over the cap → refused before reading
+    env = setup({}, (c) =>
+      c.url.includes("raw.example")
+        ? { ok: true, status: 200, headers: new Map([["content-length", String(10 * 1024 * 1024)]]), body: null, text: async () => "" }
+        : contents()(c)
+    );
+    await assert.rejects(env.tools.dispatchTool("github_read", { repo: "o/r", path: "big.bin" }), /5 MB download cap/);
+
+    // (b) actual streamed bytes over the cap → cancelled mid-read
+    env = setup({}, (c) =>
+      c.url.includes("raw.example")
+        ? {
+            ok: true,
+            status: 200,
+            headers: new Map([["content-length", "0"]]),
+            body: {
+              getReader: () => {
+                let i = 0;
+                return { read: async () => (i++ < 2 ? { done: false, value: new Uint8Array(6 * 1024 * 1024) } : { done: true, value: undefined }) };
+              },
+            },
+          }
+        : contents()(c)
+    );
+    await assert.rejects(env.tools.dispatchTool("github_read", { repo: "o/r", path: "big.bin" }), /5 MB download cap/);
+
+    // (c) a small file downloads fine
+    env = setup({}, (c) =>
+      c.url.includes("raw.example")
+        ? {
+            ok: true,
+            status: 200,
+            headers: new Map([["content-length", "3"]]),
+            body: {
+              getReader: () => {
+                let i = 0;
+                return { read: async () => (i++ < 1 ? { done: false, value: Buffer.from("abc") } : { done: true, value: undefined }) };
+              },
+            },
+            text: async () => "abc",
+          }
+        : contents()(c)
+    );
+    assert.match(await env.tools.dispatchTool("github_read", { repo: "o/r", path: "big.bin" }), /abc/);
+  } finally {
+    delete process.env.GITHUB_TOKEN;
+  }
+});
+
 test("every tool is annotated read-only", () => {
   env = setup();
   for (const t of env.tools.TOOLS) {

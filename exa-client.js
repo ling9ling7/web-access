@@ -37,6 +37,10 @@ function exaSpend() {
   return { ..._spend };
 }
 
+const EXA_CALL_EST = 0.005; // USD reserved up-front for a keyed REST search (≈ one search call)
+const DEFAULT_AGENT_EST = 1; // USD reserved for a research run when no cap is given
+const _agentReserved = new Map(); // runId → reserved USD (set at create, settled when cost is reported)
+
 /** Error that is worth retrying with another key (or keyless). */
 class RetryableError extends Error {}
 
@@ -125,6 +129,13 @@ async function httpError(response, key) {
 
 async function restPost(endpoint, body, key, timeoutMs) {
   budget.assertBudget("exa");
+  budget.reserve("exa", EXA_CALL_EST);
+  const done = { v: false };
+  const finish = (cost) => {
+    if (done.v) return;
+    done.v = true;
+    budget.settle("exa", EXA_CALL_EST, cost);
+  };
   let response;
   try {
     response = await fetch(`${EXA_API}${endpoint}`, {
@@ -134,16 +145,21 @@ async function restPost(endpoint, body, key, timeoutMs) {
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
+    finish();
     throw new RetryableError(`Exa network error: ${err.message}`);
   }
-  if (!response.ok) throw await httpError(response, key);
+  if (!response.ok) {
+    const e = await httpError(response, key);
+    finish();
+    throw e;
+  }
   const data = await response.json();
   const cost = Number(data?.costDollars?.total);
   if (Number.isFinite(cost)) {
     _spend.total += cost;
     _spend.requests += 1;
-    budget.record("exa", cost);
   }
+  finish(Number.isFinite(cost) ? cost : undefined);
   return data;
 }
 
@@ -320,12 +336,16 @@ function recordAgentCost(run) {
   const id = run?.id || run?.runId || run?.requestId;
   if (id && _agentRecorded.has(id)) return;
   if (id) _agentRecorded.add(id);
+  const est = (id && _agentReserved.get(id)) || 0;
+  if (id) _agentReserved.delete(id);
   _spend.total = Math.round((_spend.total + cost) * 1e6) / 1e6;
   _spend.requests += 1;
-  budget.record("exa", cost);
+  budget.settle("exa", est, cost); // release the reserved cap, record the real cost
 }
 
 async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchema, budget: runBudget, dataSources, previousRunId }) {
+  const est = budget.capPerCall("exa", runBudget?.maxCostDollars || DEFAULT_AGENT_EST);
+  budget.reserve("exa", est); // pre-occupy the research run's cost cap before spending
   const body = { query };
   if (effort) body.effort = effort;
   if (systemPrompt) body.systemPrompt = systemPrompt;
@@ -333,7 +353,10 @@ async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchem
   if (runBudget) body.budget = runBudget;
   if (dataSources) body.dataSources = dataSources;
   if (previousRunId) body.previousRunId = previousRunId;
-  return withRotation(async (key, t) => restPost("/agent/runs", body, key, t), { allowKeyless: false });
+  const run = await withRotation(async (key, t) => restPost("/agent/runs", body, key, t), { allowKeyless: false });
+  const id = run?.id || run?.runId || run?.requestId;
+  if (id) _agentReserved.set(id, est);
+  return run;
 }
 
 async function exaAgentGet(runId) {

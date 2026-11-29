@@ -2,6 +2,27 @@ const { execFileSync } = require("child_process");
 
 const GITHUB_API = "https://api.github.com";
 
+const SEARCH_TYPES = new Set(["repositories", "issues", "code", "commits", "topics"]);
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/** Validate owner/repo so the request can't be aimed at an arbitrary host or path. */
+function validateOwnerRepo(owner, repo) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(owner)) throw new Error(`invalid owner: "${owner}"`);
+  if (!/^[A-Za-z0-9_.-]{1,100}$/.test(repo)) throw new Error(`invalid repo: "${repo}"`);
+}
+
+/** path must stay inside the repo: no "." / ".." segments, no backslash, no absolute, no control chars. */
+function validateRepoPath(path) {
+  if (!path) return;
+  if (CONTROL_CHARS.test(path)) throw new Error(`path contains control characters: ${JSON.stringify(path)}`);
+  if (path.includes("\\")) throw new Error(`path must not contain backslash: ${path}`);
+  if (path.startsWith("/")) throw new Error(`path must be repository-relative (no absolute path): ${path}`);
+  for (const seg of path.split("/")) {
+    if (seg === "") throw new Error(`path has an empty segment (consecutive "/"): ${path}`);
+    if (seg === "." || seg === "..") throw new Error(`path must stay inside the repository (no "${seg}" segment): ${path}`);
+  }
+}
+
 const GH_CANDIDATES =
   process.platform === "win32"
     ? ["gh", "C:\\Program Files\\GitHub CLI\\gh.exe", "C:\\Program Files (x86)\\GitHub CLI\\gh.exe"]
@@ -37,6 +58,7 @@ function resolveGithubToken() {
  */
 async function searchGithub(query, options = {}) {
   const { type = "repositories", sort, order, perPage = 5 } = options;
+  if (!SEARCH_TYPES.has(type)) throw new Error(`unsupported search type: ${type}`);
 
   const params = new URLSearchParams({ q: query, per_page: String(Math.min(perPage, 30)) });
   if (sort) params.set("sort", sort);
@@ -207,6 +229,8 @@ async function ghGet(url, accept) {
  */
 async function readGithub(input, opts = {}) {
   const { owner, repo, ref, path } = parseRepoRef(input, opts);
+  validateOwnerRepo(owner, repo);
+  validateRepoPath(path);
   const base = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
   const q = ref ? `?ref=${encodeURIComponent(ref)}` : "";
   const where = `${owner}/${repo}${ref ? `@${ref}` : ""}`;
@@ -220,7 +244,12 @@ async function readGithub(input, opts = {}) {
   }
 
   const encPath = path.split("/").map(encodeURIComponent).join("/");
-  const r = await ghGet(`${base}/contents/${encPath}${q}`);
+  const contentsUrl = `${base}/contents/${encPath}${q}`;
+  const finalUrl = new URL(contentsUrl);
+  if (finalUrl.origin !== GITHUB_API || !finalUrl.pathname.startsWith(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/`)) {
+    throw new Error(`path escaped the target repository (resolved to ${finalUrl.pathname})`);
+  }
+  const r = await ghGet(contentsUrl);
   if (r.notFound) throw notFound(path);
   const data = await r.response.json();
 
@@ -238,10 +267,32 @@ async function readGithub(input, opts = {}) {
   if (data.content && data.encoding === "base64") {
     text = Buffer.from(data.content, "base64").toString("utf-8");
   } else if (data.download_url) {
-    // files over 1 MB come without inline content
+    // files over 1 MB come without inline content — stream with a hard size cap
+    const MAX_RAW_BYTES = 5 * 1024 * 1024; // 5 MB download cap (separate from the maxChars output limit)
     const raw = await fetch(data.download_url, { headers: { "User-Agent": "web-access-mcp" }, signal: AbortSignal.timeout(30000) });
     if (!raw.ok) throw new Error(`GitHub raw download failed: HTTP ${raw.status}`);
-    text = await raw.text();
+    const declared = Number(raw.headers.get("content-length") || 0);
+    if (declared > MAX_RAW_BYTES) {
+      throw new Error(`GitHub file is ${declared} bytes, above the ${Math.round(MAX_RAW_BYTES / 1e6)} MB download cap; not downloaded.`);
+    }
+    if (raw.body && typeof raw.body.getReader === "function") {
+      const reader = raw.body.getReader();
+      const chunks = [];
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_RAW_BYTES) {
+          if (reader.cancel) await reader.cancel();
+          throw new Error(`GitHub file exceeds the ${Math.round(MAX_RAW_BYTES / 1e6)} MB download cap (stopped at ${size} bytes).`);
+        }
+        chunks.push(value);
+      }
+      text = Buffer.concat(chunks).toString("utf-8");
+    } else {
+      text = await raw.text();
+    }
   } else {
     text = "";
   }

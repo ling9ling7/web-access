@@ -17,6 +17,8 @@ const { readStateFile, updateStateFile, stateFile } = require("./key-health");
 class BudgetError extends Error {}
 
 let _memory = null; // used when the state file is disabled
+const _reserved = { tavily: 0, exa: 0 }; // in-process pre-occupy ledger (this server)
+const PER_CALL_CAP = { exa: 5, tavily: 100 }; // hard per-call cap for expensive one-shot calls
 
 function today() {
   return new Date().toISOString().slice(0, 10);
@@ -67,6 +69,43 @@ function assertBudget(provider) {
   }
 }
 
+/**
+ * Pre-occupy `est` of provider spend before a paid call so that concurrent
+ * requests in this process can't collectively sail past the daily budget
+ * between the assertBudget() check and the post-request record().
+ */
+function reserve(provider, est) {
+  const n = Number(est);
+  if (!Number.isFinite(n) || n <= 0) return;
+  _reserved[provider] = Math.round((_reserved[provider] + n) * 1e6) / 1e6;
+  const budget = budgetFor(provider);
+  if (budget !== null && current()[provider] + _reserved[provider] > budget) {
+    _reserved[provider] = Math.max(0, Math.round((_reserved[provider] - n) * 1e6) / 1e6); // roll back
+    throw new BudgetError(
+      `Reserving ${n} would exceed the daily ${provider === "tavily" ? "Tavily" : "Exa"} budget ` +
+        `(${current()[provider]} already spent, projected ${current()[provider] + _reserved[provider]} / ${budget}).`
+    );
+  }
+}
+
+/** Release a reservation and record the actual reported spend. */
+function settle(provider, est, actual) {
+  const n = Number(est);
+  if (Number.isFinite(n) && n > 0) _reserved[provider] = Math.max(0, Math.round((_reserved[provider] - n) * 1e6) / 1e6);
+  if (actual !== undefined && actual !== null) record(provider, actual);
+}
+
+/** Clamp an estimated single-call cost to its per-call cap (for expensive one-shots like web_research). */
+function capPerCall(provider, est) {
+  const cap = PER_CALL_CAP[provider];
+  if (!cap) return Number(est) || 0;
+  return Math.min(Number(est) || 0, cap);
+}
+
+function reserved(provider) {
+  return _reserved[provider] || 0;
+}
+
 /** Summary for web_access_status. */
 function describe(provider) {
   const s = current();
@@ -77,4 +116,4 @@ function describe(provider) {
   return `today (UTC): ${amount} over ${s[`${provider}Requests`]} request(s) · ${of}`;
 }
 
-module.exports = { record, assertBudget, describe, current, BudgetError };
+module.exports = { record, assertBudget, reserve, settle, capPerCall, reserved, describe, current, BudgetError };

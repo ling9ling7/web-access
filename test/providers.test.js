@@ -202,3 +202,64 @@ test("cache: disabled with cacheTtlSeconds=0, errors never cached", async () => 
   await env.tools.dispatchTool("web_search", { query: "q" });
   assert.equal(env.calls.length, 2);
 });
+
+// ── Budget: pre-occupy, per-call cap, cross-process lock ─────
+
+test("budget: concurrent in-process reservations can't exceed the daily budget", () => {
+  env = setup({ exa: { dailyBudgetUsd: 1, keys: ["e-1"] } }, () => ok({}));
+  const budget = require("../budget.js");
+  let okCount = 0;
+  for (let i = 0; i < 4; i++) {
+    try {
+      budget.reserve("exa", 0.3);
+      okCount++;
+    } catch {}
+  }
+  assert.equal(okCount, 3, "only 3×0.3 fits under a $1 budget; the 4th projects 1.2");
+  assert.ok(budget.reserved("exa") > 0, "in-flight reservation is held");
+  for (let i = 0; i < 3; i++) budget.settle("exa", 0.3);
+  assert.equal(budget.reserved("exa"), 0, "reservations are released on settle");
+});
+
+test("budget: per-call cost cap clamps an expensive research run", () => {
+  const budget = require("../budget.js");
+  assert.equal(budget.capPerCall("exa", 50), 5, "clamped to the per-call cap");
+  assert.equal(budget.capPerCall("exa", 0.5), 0.5, "under the cap stays as-is");
+});
+
+test("state file: concurrent cross-process increments are not lost (lock)", async () => {
+  const { spawn } = require("node:child_process");
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-xp-"));
+  const stateFile = path.join(dir, "state.json");
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({ spend: { date: new Date().toISOString().slice(0, 10), exa: 0, tavily: 0 }, version: 1 })
+  );
+  const keyHealth = path.resolve(__dirname, "..", "key-health.js");
+  const childFile = path.join(dir, "incr.js");
+  fs.writeFileSync(
+    childFile,
+    `const kh = require(process.argv[2]);
+for (let i = 0; i < Number(process.argv[3]); i++) kh.updateStateFile((d) => { d.spend = d.spend || {}; d.spend.exa = (d.spend.exa || 0) + 1; });`
+  );
+  const NCHILD = 5;
+  const NINC = 10;
+  await Promise.all(
+    Array.from({ length: NCHILD }, () =>
+      new Promise((resolve, reject) => {
+        const p = spawn(process.execPath, [childFile, keyHealth, String(NINC)], {
+          env: { ...process.env, WEB_ACCESS_STATE_FILE: stateFile, WEB_ACCESS_CONFIG: stateFile },
+          stdio: "ignore",
+        });
+        p.on("error", reject);
+        p.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`child exited ${code}`))));
+      })
+    )
+  );
+  const final = JSON.parse(fs.readFileSync(stateFile, "utf-8")).spend.exa;
+  assert.equal(final, NCHILD * NINC, `all ${NCHILD}×${NINC} cross-process increments must be recorded, got ${final}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

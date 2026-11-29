@@ -43,6 +43,52 @@ function inV4(ip, cidr) {
   return (ipv4ToInt(ip) & mask) === (ipv4ToInt(base) & mask);
 }
 
+/**
+ * Expand a textual IPv6 address to its eight 16-bit groups, or null if it
+ * cannot be parsed. Handles "::" compression and an embedded IPv4 last group
+ * ("a.b.c.d" → two hex groups), so "::ffff:1.2.3.4" and "::ffff:0102:0304"
+ * normalize identically.
+ */
+function expandV6(addr) {
+  let s = String(addr).toLowerCase().replace(/^\[|\]$/g, "");
+  if (s === "") return null;
+  const lastColon = s.lastIndexOf(":");
+  const v4 = s.slice(lastColon + 1);
+  if (v4.includes(".")) {
+    const o = v4.split(".");
+    if (o.length !== 4 || o.some((x) => !/^\d+$/.test(x) || +x > 255)) return null;
+    s = s.slice(0, lastColon + 1) + ((+o[0] << 8) | +o[1]).toString(16) + ":" + ((+o[2] << 8) | +o[3]).toString(16);
+  }
+  let groups;
+  if (s.includes("::")) {
+    const [a, b] = s.split("::");
+    const l = a ? a.split(":") : [];
+    const r = b ? b.split(":") : [];
+    if (l.length + r.length > 8) return null;
+    groups = [...l, ...Array(8 - l.length - r.length).fill("0"), ...r];
+  } else {
+    groups = s.split(":");
+  }
+  if (groups.length !== 8) return null;
+  const nums = groups.map((g) => parseInt(g, 16));
+  if (nums.some((n) => Number.isNaN(n) || n > 0xffff)) return null;
+  return nums;
+}
+
+/**
+ * If the address embeds an IPv4 address in its last 32 bits — the IPv4-mapped
+ * range (::ffff:0:0/96) or the deprecated IPv4-compatible range (0:0:0:0:0:0/96),
+ * in either dotted ("::ffff:1.2.3.4") or hex ("::ffff:0102:0304") form —
+ * return that IPv4, else null.
+ */
+function v6MappedV4(addr) {
+  const g = expandV6(addr);
+  if (!g) return null;
+  if (g[0] !== 0 || g[1] !== 0 || g[2] !== 0 || g[3] !== 0 || g[4] !== 0) return null;
+  if (g[5] !== 0xffff && g[5] !== 0) return null;
+  return `${(g[6] >> 8) & 0xff}.${g[6] & 0xff}.${(g[7] >> 8) & 0xff}.${g[7] & 0xff}`;
+}
+
 const PRIVATE_V4 = [
   "0.0.0.0/8", // "this" network
   "10.0.0.0/8", // private
@@ -68,9 +114,9 @@ function isPrivateIp(ip) {
   if (net.isIPv6(ip)) {
     const v = ip.toLowerCase().replace(/^\[|\]$/g, "");
     if (v === "::" || v === "::1") return true;
-    const mapped = v.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isPrivateIp(mapped[1]);
-    const first = parseInt(v.split(":")[0] || "0", 16);
+    const m4 = v6MappedV4(v);
+    if (m4) return isPrivateIp(m4);
+    const first = (expandV6(v) || [0])[0];
     if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
     if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
     if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
@@ -85,9 +131,9 @@ function isInternalIp(ip) {
   if (net.isIPv6(ip)) {
     const v = ip.toLowerCase().replace(/^\[|\]$/g, "");
     if (v === "::" || v === "::1") return true;
-    const mapped = v.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isInternalIp(mapped[1]);
-    const first = parseInt(v.split(":")[0] || "0", 16);
+    const m4 = v6MappedV4(v);
+    if (m4) return isInternalIp(m4);
+    const first = (expandV6(v) || [0])[0];
     if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
     if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
     return false; // ff00::/8 multicast is bogon, not internal

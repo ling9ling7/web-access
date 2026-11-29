@@ -41,6 +41,7 @@ function cacheFile() {
 }
 
 function persistable(key, value) {
+  if (key.startsWith("github_read:")) return false; // repo contents (possibly private) never hit disk
   return !key.startsWith("__") && typeof value === "string" && value.length <= MAX_PERSIST_VALUE;
 }
 
@@ -52,6 +53,7 @@ function loadFromDisk() {
     const data = JSON.parse(fs.readFileSync(file, "utf-8"));
     const now = Date.now();
     for (const [k, v] of Object.entries(data?.entries || {})) {
+      if (k.startsWith("github_read:")) continue; // never trust a persisted repo snapshot
       if (v && v.expires > now && !_store.has(k)) _store.set(k, v);
     }
   } catch {
@@ -69,14 +71,14 @@ function saveToDisk() {
       onDisk = JSON.parse(fs.readFileSync(file, "utf-8"))?.entries || {};
     } catch {}
     const entries = {};
-    for (const [k, v] of Object.entries(onDisk)) if (v && v.expires > now) entries[k] = v;
+    for (const [k, v] of Object.entries(onDisk)) if (v && v.expires > now && !k.startsWith("github_read:")) entries[k] = v;
     for (const [k, v] of _store) if (v.expires > now && persistable(k, v.value)) entries[k] = v;
     const keys = Object.keys(entries).sort((a, b) => entries[b].expires - entries[a].expires).slice(0, MAX_ENTRIES);
     const out = {};
     for (const k of keys) out[k] = entries[k];
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries: out }));
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries: out }), { mode: 0o600 });
     fs.renameSync(tmp, file);
   } catch (err) {
     console.error(`[cache] Could not save ${file}: ${err.message}`);

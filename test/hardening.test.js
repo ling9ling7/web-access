@@ -35,6 +35,33 @@ test("url-guard: classifies private and public IPs", () => {
   }
 });
 
+test("url-guard: hex-encoded IPv4-mapped IPv6 is classified as private/internal", () => {
+  env = setup();
+  const { isPrivateIp, isInternalIp } = require("../url-guard.js");
+  for (const ip of ["::ffff:7f00:1", "::ffff:a9fe:a9fe", "::ffff:c0a8:1", "::ffff:ac10:1"]) {
+    assert.equal(isPrivateIp(ip), true, `isPrivateIp(${ip})`);
+  }
+  for (const ip of ["::ffff:7f00:1", "::ffff:a9fe:a9fe"]) {
+    assert.equal(isInternalIp(ip), true, `isInternalIp(${ip})`);
+  }
+  assert.equal(isPrivateIp("::ffff:8888:8888"), false, "public mapped v6 must stay public");
+});
+
+test("url-guard: assertPublicUrl refuses hex-mapped loopback / cloud metadata", async () => {
+  env = setup();
+  const { assertPublicUrl } = require("../url-guard.js");
+  await assert.rejects(assertPublicUrl("http://[::ffff:7f00:1]/admin"), /internal address/);
+  await assert.rejects(assertPublicUrl("http://[::ffff:a9fe:a9fe]/latest/meta-data/"), /internal address/);
+});
+
+test("url-guard: a public IPv4-mapped IPv6 address is still allowed (URL level)", async () => {
+  env = setup();
+  const { assertPublicUrl, isPrivateIp } = require("../url-guard.js");
+  assert.equal(isPrivateIp("::ffff:8888:8888"), false, "public mapped address must not be private");
+  const u = await assertPublicUrl("http://[::ffff:8888:8888]/"); // public: must not throw
+  assert.equal(isPrivateIp(u.hostname), false, `resolved host ${u.hostname} is public`);
+});
+
 test("get_contents: refuses cloud metadata / localhost and never forwards them to Tavily", async () => {
   env = setup({ tavily: { keys: ["tvly-A"] } }, () => page(LONG));
   for (const url of ["http://169.254.169.254/latest/meta-data/", "http://localhost:3000/", "http://127.0.0.1/", "http://printer.local/"]) {

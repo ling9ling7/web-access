@@ -8,6 +8,8 @@ const TAVILY_API = "https://api.tavily.com";
 // Endpoints Tavily serves in keyless mode (opt-in: "tavily": { "keyless": true }).
 const KEYLESS_ENDPOINTS = new Set(["/search", "/extract"]);
 
+const TAV_CALL_EST = 1; // credits reserved up-front per keyed call (≈ one basic search)
+
 function keylessEnabled() {
   return loadConfig()?.tavily?.keyless === true;
 }
@@ -49,18 +51,26 @@ async function callTavily(endpoint, payload, { deadlineMs } = {}) {
     );
   }
   budget.assertBudget("tavily");
+  budget.reserve("tavily", TAV_CALL_EST);
+  const done = { v: false };
+  const finish = (cost) => {
+    if (done.v) return;
+    done.v = true;
+    budget.settle("tavily", TAV_CALL_EST, cost);
+  };
   payload = { ...payload, include_usage: true };
 
   if (keyless) {
     const cfgTimeout = Number(loadConfig()?.tavily?.timeoutMs);
     const t = deadlineMs || (cfgTimeout > 0 ? cfgTimeout : DEFAULT_DEADLINE_MS);
     const data = await attemptOnce(endpoint, payload, null, t);
-    budget.record("tavily", creditsUsed(endpoint, payload, data));
+    finish(creditsUsed(endpoint, payload, data));
     return data;
   }
 
   const keys = keysInRotationOrder();
   if (keys.length === 0) {
+    finish();
     throw new Error("All Tavily keys are cooling down (rate-limited or out of credits).");
   }
 
@@ -79,14 +89,18 @@ async function callTavily(endpoint, payload, { deadlineMs } = {}) {
     try {
       const data = await attemptOnce(endpoint, payload, key, Math.min(remaining, Math.max(MAX_ATTEMPT_MS, total / 2)));
       markSuccess("tavily", key);
-      budget.record("tavily", creditsUsed(endpoint, payload, data));
+      finish(creditsUsed(endpoint, payload, data));
       return data;
     } catch (err) {
-      if (!(err instanceof RetryableError)) throw err;
+      if (!(err instanceof RetryableError)) {
+        finish();
+        throw err;
+      }
       lastError = err;
       if (i < keys.length - 1) console.error(`[tavily] Key #${i + 1}: ${err.message} — trying next key...`);
     }
   }
+  finish();
   throw lastError || new Error("Tavily request failed");
 }
 
