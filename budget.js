@@ -18,6 +18,7 @@
  */
 
 const crypto = require("crypto");
+const fs = require("fs");
 const { loadConfig } = require("./config");
 const { readStateFile, updateStateFile, stateFile, StateLockError } = require("./key-health");
 
@@ -28,6 +29,63 @@ const _memRes = { exa: new Map(), tavily: new Map() }; // memory-only mode (stat
 const PER_CALL_CAP = { exa: 5, tavily: 100 }; // hard per-call cap for expensive one-shot calls
 const DEFAULT_RES_TTL_MS = 10 * 60 * 1000; // a plain call's reservation lapses after this
 const SETTLED_CAP = 200; // keep the dedupe list bounded
+
+// Instance identity for this process: the pid ALONE is not proof of
+// ownership — the OS reuses pids. Each reservation records pid + start-time
+// bucket + a per-process uuid so a reused pid can be told apart from the
+// original owner (see ownerAlive below).
+const INSTANCE = {
+  pid: process.pid,
+  start: Math.round((Date.now() - process.uptime() * 1000) / 1000) * 1000, // start time, 1s bucket
+  token: crypto.randomUUID(),
+};
+
+/**
+ * Does a reservation's owner still exist?
+ *  - pid missing (ESRCH) → the owner is gone, whatever that pid means now
+ *  - pid present but its start time differs (Linux, verifiable) → the pid
+ *    was REUSED: a different process now owns it, the original is gone
+ *  - pid present, start time unverifiable (Windows) → assume alive and let
+ *    the reservation's own TTL bound it (documented limitation, never
+ *    underbook on an assumption)
+ */
+function ownerAlive(r, now) {
+  if ((process.env.WEB_ACCESS_OWNER_CHECK || "auto").toLowerCase() === "off") return false; // TTL-only mode
+  const pid = Number(r.pid);
+  let alive = false;
+  try {
+    process.kill(pid, 0);
+    alive = true;
+  } catch (e) {
+    alive = e.code === "EPERM";
+  }
+  if (!alive) return false;
+  if (process.platform === "linux" && Number.isFinite(Number(r.start))) {
+    const s = linuxProcStart(pid);
+    if (s === null) return false; // vanished between the two checks
+    if (Math.abs(s - Number(r.start)) > 5000) return false; // reused pid: a different process
+  }
+  return true;
+}
+
+/** Process start time in ms (Linux, via /proc), or null when the pid is gone. */
+function linuxProcStart(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf-8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" "); // comm can contain spaces
+    const ticks = Number(fields[19]); // field 22: starttime, clock ticks since boot
+    const btime = Number(
+      fs
+        .readFileSync("/proc/stat", "utf-8")
+        .split("\n")
+        .find((l) => l.startsWith("btime "))
+        .split(" ")[1]
+    );
+    return btime * 1000 + (ticks * 1000) / 100; // USER_HZ=100 (documented assumption)
+  } catch {
+    return null;
+  }
+}
 
 const _sab = typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new SharedArrayBuffer(4)) : null;
 const nap = (ms) => {
@@ -83,16 +141,17 @@ function withBudgetLock(fn, retries = 2) {
   }
 }
 
-/** Is a reservation's owning process still alive? (ESRCH = dead; EPERM counts as alive.) */
-function pidAlive(pid) {
-  const p = Number(pid);
-  if (!Number.isFinite(p) || p <= 0 || p === process.pid) return true;
-  try {
-    process.kill(p, 0);
-    return true;
-  } catch (e) {
-    return e.code === "EPERM";
-  }
+/** Day rollover only: fresh spend counters for a new UTC day. */
+function normalizeSpendBase(data) {
+  const t = today();
+  const s = data.spend && data.spend.date === t ? { ...fresh(), ...data.spend } : fresh();
+  data.spend = s;
+  return s;
+}
+
+/** Rollover + orphan reaping; run inside the lock before any budget math. */
+function normalizeSpend(data) {
+  return reapReservations(data, Date.now());
 }
 
 function pushSettled(data, id) {
@@ -110,31 +169,24 @@ function pendingFor(data, provider) {
   return round6(sum);
 }
 
-/**
- * Day rollover + orphan reaping, always done inside the lock before any
- * budget math: a reservation whose owner process is dead, or whose TTL has
- * lapsed, is booked at its ESTIMATE (the real cost is unknown — never zero)
- * and removed so it can't hold the budget hostage.
- */
-function normalizeSpend(data) {
-  const t = today();
-  const s = data.spend && data.spend.date === t ? { ...fresh(), ...data.spend } : fresh();
-  data.spend = s;
-  const now = Date.now();
+/** Reap-or-keep decision for one pending reservation (see ownerAlive above). */
+function reapReservations(data, now) {
+  const s = normalizeSpendBase(data);
   for (const id of Object.keys(data.reservations || {})) {
     const r = data.reservations[id];
-    if (!r || r.date !== t) {
+    if (!r || r.date !== today()) {
       delete data.reservations[id];
       continue;
     }
     const ttl = Number(r.ttl);
     const limit = Number.isFinite(ttl) && ttl > 0 ? ttl : (Number(r.at) || now) + DEFAULT_RES_TTL_MS;
-    // Reap only when BOTH the owner is gone AND the reservation has aged past
-    // its own TTL. A reservation whose request may still be in flight (fresh
-    // TTL) is kept even if the owning pid no longer answers — e.g. pid reuse
-    // on Windows — so a live request is never released by a mere timeout.
-    if (pidAlive(r.pid)) continue;
-    if (now <= limit) continue;
+    // Keep only while the owner still exists AND the window is open. A dead
+    // owner is reaped at once (booked at estimate — its cost is unknown,
+    // never zero). A live-but-reused pid (unverifiable off-Linux) or an
+    // orphaned live request is bounded by its own TTL, which is always at
+    // least the in-flight request duration, so in-flight requests are never
+    // released by a mere timeout.
+    if (ownerAlive(r, now) && now <= limit) continue;
     const est = Number(r.est) || 0;
     s[r.provider] = round6((s[r.provider] || 0) + est);
     s[`${r.provider}Estimated`] = round6((s[`${r.provider}Estimated`] || 0) + est); // booked as an estimate
@@ -227,7 +279,16 @@ function reserve(provider, est, opts = {}) {
             `(${spent} / ${budget} ${unitOf(provider)} used, ${pending} reserved in-flight by this or other processes).`
         );
       }
-      data.reservations[id] = { provider, est: n, at, pid: process.pid, owner: id, date: today(), ttl };
+      data.reservations[id] = {
+        provider,
+        est: n,
+        at,
+        pid: INSTANCE.pid,
+        start: INSTANCE.start,
+        instance: INSTANCE.token,
+        date: today(),
+        ttl,
+      };
     })
   );
   return id;

@@ -82,6 +82,20 @@ try {
     kh.updateStateFile((d) => { d.marker = process.argv[3]; });
     process.exit(0);
   }
+  if (mode === "fence") { // claim a lock, pause INSIDE the critical section past the
+                          // absolute cap, then try to commit — must be fence-refused
+    kh.acquireStateLock(file);
+    if (process.env.WA_READY) fs.writeFileSync(process.env.WA_READY, "1");
+    try {
+      kh.updateStateFile((d) => {
+        d.marker = "a";
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.argv[3]) || 0);
+      });
+      process.exit(0);
+    } catch (e2) {
+      process.exit(e2.name === "StateLockError" ? 46 : 43); // 46 = fence violation refused the commit
+    }
+  }
   if (mode === "forge-release") { // release a lock we do not hold
     const lp = file + ".lock";
     kh.releaseStateLock({ lp, token: "forged-token" });
@@ -123,9 +137,10 @@ test("lock: a non-holder cannot release another process's lock (fenced release)"
 
 test("lock: a crashed holder is broken over, and the lock file is recovered", async () => {
   const s = freshState();
-  s.env.WEB_ACCESS_LOCK_STALE_MS = "400";
+  s.env.WEB_ACCESS_LOCK_STALE_MS = "400"; // fast break when the owner is confirmed gone
+  s.env.WEB_ACCESS_LOCK_ABS_STALE_MS = "900"; // safety valve when the pid was already reused
   assert.equal(await runChild(LOCK_CHILD, [path.join(ROOT, "key-health.js"), "hold-crash"], s.env), 0);
-  await new Promise((r) => setTimeout(r, 600)); // let the dead holder's lock go stale
+  await new Promise((r) => setTimeout(r, 600)); // the dead holder's lock goes stale
   assert.equal(await runChild(LOCK_CHILD, [path.join(ROOT, "key-health.js"), "try-after-stale"], s.env), 0);
   assert.equal(s.read().marker, "b", "the broken-over lock let a new owner write");
   assert.ok(!fs.existsSync(`${s.stateFile}.lock`), "the new owner released the lock");
@@ -163,6 +178,39 @@ kh.updateStateFile((d) => { d.marker = "ok"; });
   s.cleanup();
 });
 
+test("lock: a live-but-paused holder is NOT broken by file age; the waiter times out and writes nothing", async () => {
+  const s = freshState();
+  s.env.WEB_ACCESS_LOCK_STALE_MS = "300"; // ordinary staleness window
+  s.env.WEB_ACCESS_LOCK_ABS_STALE_MS = "600000"; // absolute cap stays huge
+  const ready = path.join(s.dir, "ready");
+  const holder = runChild(LOCK_CHILD, [path.join(ROOT, "key-health.js"), "hold", "2500"], s.env, { WA_READY: ready });
+  assert.ok(await waitForFile(ready), "holder took the lock");
+  await new Promise((r) => setTimeout(r, 500)); // lock now older than the 300ms stale window, owner still alive
+  s.env.WEB_ACCESS_LOCK_WAIT_MS = "700";
+  const waiter = runChild(LOCK_CHILD, [path.join(ROOT, "key-health.js"), "try-timeout"], s.env);
+  assert.equal(await waiter, 42, "a live owner is never judged dead by file age alone");
+  assert.equal(s.read().marker, undefined, "the timed-out waiter wrote nothing");
+  assert.equal(await holder, 0, "the holder recovered and released normally");
+  s.cleanup();
+});
+
+test("lock: after an absolute-cap takeover, the old holder's late write is fence-refused", async () => {
+  const s = freshState();
+  s.env.WEB_ACCESS_LOCK_STALE_MS = "300";
+  s.env.WEB_ACCESS_LOCK_ABS_STALE_MS = "1200";
+  const ready = path.join(s.dir, "ready");
+  const a = runChild(LOCK_CHILD, [path.join(ROOT, "key-health.js"), "fence", "2200"], s.env, { WA_READY: ready });
+  assert.ok(await waitForFile(ready), "A took the lock and is pausing");
+  await new Promise((r) => setTimeout(r, 1500)); // A's lock outlives the 1200ms absolute cap
+  s.env.WEB_ACCESS_LOCK_WAIT_MS = "3000";
+  const b = runChild(LOCK_CHILD, [path.join(ROOT, "key-health.js"), "write", "b"], s.env);
+  const [ra, rb] = await Promise.all([a, b]);
+  assert.equal(rb, 0, "B broke over the aged lock and wrote under it");
+  assert.equal(ra, 46, "A's late write was refused (fence violation), not applied");
+  assert.equal(s.read().marker, "b", "the new owner's data survived; the old owner's write never landed");
+  s.cleanup();
+});
+
 // ── B. Key cooldowns across processes ─────────────────────────────
 
 const COOL_CHILD = `
@@ -191,6 +239,47 @@ test("cooldowns: deleting one key in one process keeps another process's key", a
   const cds = Object.keys(s.read().cooldowns || {});
   assert.equal(cds.filter((k) => k.startsWith("exa:")).length, 0, "keyA is gone");
   assert.equal(cds.filter((k) => k.startsWith("tavily:")).length, 1, "keyB (other process) is untouched");
+  s.cleanup();
+});
+
+test("cooldowns: a process re-reads another process's key from disk after its own write (memory sync)", async () => {
+  const s = freshState();
+  const A = `
+const kh = require(process.argv[1]);
+kh.markFailure("exa", "keyA", 429);
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600); // B's write lands in this window
+process.exit(kh.isCooling("tavily", "keyB") ? 0 : 1); // the in-memory query must see B's entry
+`;
+  const B = `
+const kh = require(process.argv[1]);
+kh.markFailure("tavily", "keyB", 432);
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 900);
+`;
+  const [ra, rb] = await Promise.all([
+    runChild(A, [path.join(ROOT, "key-health.js")], s.env),
+    runChild(B, [path.join(ROOT, "key-health.js")], s.env),
+  ]);
+  assert.equal(ra, 0, "A's query returned B's fresh cooldown state (memory reloaded from disk)");
+  assert.equal(rb, 0);
+  const cds = s.read().cooldowns || {};
+  assert.ok(Object.keys(cds).some((k) => k.startsWith("exa:")), "A's own key survived B's write");
+  assert.ok(Object.keys(cds).some((k) => k.startsWith("tavily:")), "B's key survived A's write");
+  s.cleanup();
+});
+
+test("cooldowns: two processes writing the same key leave exactly one valid entry", async () => {
+  const s = freshState();
+  const P = `
+const kh = require(process.argv[1]);
+kh.markFailure("exa", "keyX", Number(process.argv[2]));
+`;
+  await Promise.all([
+    runChild(P, [path.join(ROOT, "key-health.js"), "429"], s.env),
+    runChild(P, [path.join(ROOT, "key-health.js"), "432"], s.env),
+  ]);
+  const entries = Object.entries(s.read().cooldowns || {}).filter(([k]) => k.startsWith("exa:"));
+  assert.equal(entries.length, 1, "one entry, last-writer-wins — no lost update, no duplicate");
+  assert.ok(Number(entries[0][1].until) > Date.now(), "the surviving entry is still active");
   s.cleanup();
 });
 
@@ -260,5 +349,64 @@ b.release("exa", "does-not-exist-2");
   const pending = Object.values(st.reservations || {});
   assert.equal(pending.length, 1, "the other process's-style reservation is untouched");
   assert.equal(pending[0].est, 0.2);
+  s.cleanup();
+});
+
+test("reservations: a reused pid with a foreign start-time is not mistaken for the original owner", async () => {
+  const s = freshState();
+  const now = Date.now();
+  const st = s.read();
+  st.reservations = {
+    "reuse-1": {
+      provider: "exa",
+      est: 0.3,
+      at: now - 3600e3,
+      pid: process.pid, // a LIVE pid that the OS reused
+      start: now - 86400e3, // ...but whose recorded start time is a day old → mismatch
+      instance: "forged-token",
+      date: new Date(now).toISOString().slice(0, 10),
+      ttl: now - 1000, // window long lapsed
+    },
+  };
+  fs.writeFileSync(s.stateFile, JSON.stringify(st));
+  const CHILD = `
+const b = require(process.argv[1]);
+b.reserve("exa", 0.1); // triggers the reaper; must not be confused by the reused-pid record
+`;
+  assert.equal(await runChild(CHILD, [path.join(ROOT, "budget.js")], s.env), 0, "the new process's own reservation succeeded");
+  const st2 = s.read();
+  assert.equal(st2.reservations["reuse-1"], undefined, "the foreign (reused-pid, lapsed) record was reaped");
+  assert.equal(st2.spend.exa, 0.3, "only the reaped 0.3 estimate was booked; the child reserved 0.1 but never settled it");
+  assert.ok(Object.values(st2.reservations).some((r) => r.est === 0.1), "the new process's own reservation is intact");
+  s.cleanup();
+});
+
+test("reservations: a live owner inside its TTL window is never reaped", async () => {
+  const s = freshState();
+  const now = Date.now();
+  // this test process's own start-time bucket (same formula the library uses)
+  const myStart = Math.round((Date.now() - process.uptime() * 1000) / 1000) * 1000;
+  const st = s.read();
+  st.reservations = {
+    "live-1": {
+      provider: "exa",
+      est: 0.2,
+      at: now - 1000,
+      pid: process.pid, // this test process: alive
+      start: myStart, // its real start time, so the Linux signature check matches
+      instance: "live-token",
+      date: new Date(now).toISOString().slice(0, 10),
+      ttl: now + 600000,
+    },
+  };
+  fs.writeFileSync(s.stateFile, JSON.stringify(st));
+  const CHILD = `
+const b = require(process.argv[1]);
+b.reserve("exa", 0.1);
+`;
+  assert.equal(await runChild(CHILD, [path.join(ROOT, "budget.js")], s.env), 0);
+  const st2 = s.read();
+  assert.ok(st2.reservations["live-1"], "a live owner's in-window reservation survives other processes' writes");
+  assert.equal(st2.spend.exa, 0, "nothing was reaped or booked");
   s.cleanup();
 });

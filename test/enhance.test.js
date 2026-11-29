@@ -212,9 +212,11 @@ test("Tavily daily credit budget: reported credits are counted, then that side d
 
 test("Exa daily USD budget uses costDollars", async () => {
   env = setup({ exa: { keys: ["e-1"], dailyBudgetUsd: 0.01 } }, () => exaOk(exaText([{ title: "E", url: "https://e.example" }])));
-  await env.tools.dispatchTool("web_search", { query: "a" }); // 0.005
-  await env.tools.dispatchTool("web_search", { query: "b" }); // 0.010
-  await assert.rejects(env.tools.dispatchTool("web_search", { query: "c" }), /Daily Exa budget reached/);
+  // lite searches reserve 0.004 each (below the 0.005 that lands after each
+  // settle), so two fit; the third is refused at the budget gate
+  await env.tools.dispatchTool("web_search", { query: "a", type: "lite" }); // 0.005 settled
+  await env.tools.dispatchTool("web_search", { query: "b", type: "lite" }); // 0.010 settled
+  await assert.rejects(env.tools.dispatchTool("web_search", { query: "c", type: "lite" }), /Daily Exa budget reached/);
 });
 
 test("Tavily keyless mode is opt-in and only for search/extract", async () => {

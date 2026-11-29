@@ -37,7 +37,40 @@ function exaSpend() {
   return { ..._spend };
 }
 
-const EXA_CALL_EST = 0.005; // USD reserved up-front for a keyed REST call (≈ one search call)
+// Exa REST pay-as-you-go rates (exa.ai/pricing, fetched 2026-11-29), USD per
+// request. Base prices include up to 10 results; every result above 10 adds
+// $1/1k. AI page summaries add $1/1k pages. Contents bills $1/1k pages per
+// content type — one page with text AND highlights counts twice, so we
+// reserve for the two types our /contents calls return by default.
+const EXA_SEARCH_USD = { lite: 0.004, auto: 0.007, deep: 0.012 }; // deep covers deep-lite too
+const EXA_EXTRA_RESULT_USD = 0.001;
+const EXA_ANSWER_USD = 0.005;
+const EXA_CONTENTS_USD_PER_PAGE_TYPE = 0.001;
+
+/** Per-endpoint cost estimate, computed from the request parameters BEFORE the call. */
+function estimateExaCost(endpoint, payload = {}) {
+  switch (endpoint) {
+    case "/search": {
+      const type = EXA_TYPES.includes(payload.type) ? payload.type : "auto";
+      const base = EXA_SEARCH_USD[type] ?? EXA_SEARCH_USD.auto;
+      const n = Math.max(1, Number(payload.numResults) || 5);
+      const extra = Math.max(0, n - 10) * EXA_EXTRA_RESULT_USD;
+      const summaries = payload.contents?.summary ? n * EXA_CONTENTS_USD_PER_PAGE_TYPE : 0;
+      return Math.round((base + extra + summaries) * 1e6) / 1e6;
+    }
+    case "/answer":
+      return EXA_ANSWER_USD;
+    case "/contents": {
+      const n = Array.isArray(payload.urls) && payload.urls.length ? payload.urls.length : 1;
+      const types = 2; // text + highlights, the two types Exa returns by default
+      return Math.round(n * types * EXA_CONTENTS_USD_PER_PAGE_TYPE * 1e6) / 1e6;
+    }
+    default:
+      return 0.01; // unknown endpoint — reserve conservatively
+  }
+}
+
+const EXA_CALL_EST = 0.005; // nominal floor reserved for the /agent/runs create call itself
 const _agentReserved = new Map(); // runId → { resId, est } (set at create, settled when cost is reported)
 
 /** Error that is worth retrying with another key (or keyless). */
@@ -126,9 +159,9 @@ async function httpError(response, key) {
 
 // ── REST (keyed) ─────────────────────────────────────────────
 
-async function restPost(endpoint, body, key, timeoutMs) {
+async function restPost(endpoint, body, key, timeoutMs, est) {
   budget.assertBudget("exa");
-  const resId = budget.reserve("exa", EXA_CALL_EST);
+  const resId = budget.reserve("exa", est ?? estimateExaCost(endpoint, body));
   const done = { v: false };
   const finishOk = (cost) => {
     if (done.v) return;
@@ -328,17 +361,22 @@ const RESEARCH_RES_TTL_MS = 10 * 60 * 1000; // 5 min wait cap + 5 min grace
 
 /**
  * One effective budget number, shared by the wire request and the internal
- * reservation so the two can never drift apart:
- * - user-provided maxCostDollars, clamped to the project's per-call cap;
- * - otherwise the API default cap for metered efforts (clamped the same way);
- * - otherwise a $1 protective floor for fixed efforts (enrichment calls are
- *   the only uncapped part; $1 is the API's minimum accepted budget).
+ * reservation so the two can never drift apart (Exa docs 2026-11-29):
+ * - user-provided maxCostDollars: clamped to the project's per-call cap.
+ *   For fixed efforts the API treats it as the TOTAL run ceiling (the fixed
+ *   request price is subtracted before enrichment calls are allowed), so the
+ *   clamped value is also the right reservation.
+ * - metered efforts without a user budget: the API's default cap, clamped to
+ *   the project cap ($5 keeps us under auto's $5 and ultra's $20 defaults).
+ * - fixed efforts without a user budget: a $1 protective floor as the wire
+ *   cap (never below the fixed request price, which the API would reject),
+ *   reserving the same $1 — enrichment is the only open-ended part.
  */
 function effectiveAgentBudget(effort, runBudget) {
   const userMax = Number(runBudget?.maxCostDollars);
   const cap = budget.capPerCall("exa", 5); // PER_CALL_CAP.exa
   if (Number.isFinite(userMax) && userMax > 0) return Math.min(userMax, cap);
-  if (AGENT_FIXED_USD[effort] !== undefined) return 1;
+  if (AGENT_FIXED_USD[effort] !== undefined) return Math.max(1, AGENT_FIXED_USD[effort]);
   return Math.min(AGENT_DEFAULT_CAP_USD[effort] ?? 5, cap);
 }
 
@@ -396,7 +434,10 @@ async function exaAgentCreate({ query, effort = "low", systemPrompt, outputSchem
   if (previousRunId) body.previousRunId = previousRunId;
   let run;
   try {
-    run = await withRotation(async (key, t) => restPost("/agent/runs", body, key, t), { allowKeyless: false });
+    run = await withRotation(
+      async (key, t) => restPost("/agent/runs", body, key, t, EXA_CALL_EST),
+      { allowKeyless: false }
+    );
   } catch (err) {
     budget.release("exa", resId); // the run never started — release without booking
     throw err;
@@ -450,4 +491,19 @@ function tryParseJson(body) {
   return null;
 }
 
-module.exports = { exaSearch, exaAnswer, exaContents, exaSpend, callExaMcp, exaAgentCreate, exaAgentGet, exaAgentWait, EXA_CATEGORIES, EXA_TYPES, AGENT_EFFORTS, AGENT_TERMINAL };
+module.exports = {
+  exaSearch,
+  exaAnswer,
+  exaContents,
+  exaSpend,
+  callExaMcp,
+  exaAgentCreate,
+  exaAgentGet,
+  exaAgentWait,
+  EXA_CATEGORIES,
+  EXA_TYPES,
+  AGENT_EFFORTS,
+  AGENT_TERMINAL,
+  estimateExaCost,
+  effectiveAgentBudget,
+};

@@ -93,21 +93,26 @@ function readStateFile() {
 }
 
 /**
- * Cross-process lock on the state file. A second process that finds the lock
- * waits (up to ~3s) and, if it is stale (holder died / too old), takes it
- * over atomically. If it still cannot acquire it, the acquisition THROWS —
- * callers must retry a finite number of times; writing the state file
- * without the lock is never an option.
+ * Break policy for a held lock:
+ *   - owner pid CONFIRMED GONE (ESRCH, reliable on Linux) → break after the
+ *     ordinary stale window (15 s).
+ *   - owner alive or unverifiable (Windows pid reuse, EPERM) → never break
+ *     on ordinary staleness: a paused holder is not a dead one. Only the
+ *     absolute cap (10 min) bounds the wait, and even that break is safe
+ *     because of the fence protocol below.
+ *   - unreadable lock meta → break only after the corrupt window (30 s; a
+ *     real holder writes the lock file in microseconds).
  *
- * Lock file carries { pid, at, token } in a single write, so it never sits
- * in an empty state long enough for a waiter to mistake init for a dead
- * holder. A stale lock is broken by RENAME (atomic: exactly one waiter wins,
- * the losers see ENOENT and keep waiting). Release is fenced on the token:
- * a holder whose lock was broken over by a waiter cannot delete the lock a
- * new holder has since taken.
+ * Fence protocol (what makes ANY break safe): every acquisition CLAIMS the
+ * next value of the state file's monotonic fenceSeq (a durable write under
+ * the freshly taken lock) and records it in the lock meta. A commit is
+ * accepted only while its claimed fence is still the newest on disk — so a
+ * broken-over old holder that later resumes finds its fence superseded and
+ * its commit is refused (fence violation), not silently clobbering the new
+ * owner's data.
  *
- * WEB_ACCESS_LOCK_WAIT_MS / WEB_ACCESS_LOCK_STALE_MS override the limits
- * (used by tests to exercise the stale-break path without waiting 15s).
+ * WEB_ACCESS_LOCK_WAIT_MS / _STALE_MS / _ABS_STALE_MS / _CORRUPT_MS
+ * override the limits (used by tests to exercise the paths without waiting).
  */
 class StateLockError extends Error {
   constructor(message, { cause, retryable = true } = {}) {
@@ -121,12 +126,23 @@ const _lockSAB = typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new S
 const syncSleep = (ms) => {
   if (_lockSAB) Atomics.wait(_lockSAB, 0, 0, ms);
 };
-const LOCK_EMPTY_GRACE_MS = 2000; // an unreadable lock is only broken if it has persisted this long
 const LOCK_RETRY_CODES = new Set(["EACCES", "EPERM", "EAGAIN", "EINTR", "EBUSY"]);
 const envMs = (k, d) => {
   const n = Number(process.env[k]);
   return Number.isFinite(n) && n > 0 ? n : d;
 };
+
+/** Is a process with this pid running right now? (ESRCH = gone; EPERM counts as alive.) */
+function pidAlive(pid) {
+  const p = Number(pid);
+  if (!Number.isFinite(p) || p <= 0) return false;
+  try {
+    process.kill(p, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
 
 function acquireStateLock(file) {
   const lp = `${file}.lock`;
@@ -135,11 +151,49 @@ function acquireStateLock(file) {
   const deadline = Date.now() + waitMs;
   for (;;) {
     try {
-      // Create the lock and its meta in one call so the file never exists
-      // empty in steady state.
+      // Create the lock file, then CLAIM a fence number: while holding the
+      // lock, bump the state file's monotonic fenceSeq and record it in the
+      // lock meta. A committer must still see its own fence on disk, so a
+      // broken-over old holder's late commit is refused (see
+      // updateStateFile). The claim doubles as a durable write, so the
+      // state file exists from the first lock onward.
       fs.writeFileSync(lp, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { flag: "wx", mode: 0o600 });
       sweepStaleLockFiles(file);
-      return { lp, token };
+      let data = normalizeState(null);
+      let fileExists = false;
+      try {
+        data = normalizeState(JSON.parse(fs.readFileSync(file, "utf-8")));
+        fileExists = true;
+      } catch (e) {
+        // A corrupt state file is quarantined before the claim rewrites it.
+        if (e.code === "ENOENT") {
+          fileExists = false;
+        } else {
+          const q = `${file}.corrupt-${Date.now()}`;
+          try {
+            fs.renameSync(file, q);
+            console.error(`[web-access] state file ${file} is corrupt (${e.message}); quarantined to ${q}`);
+          } catch {
+            try {
+              fs.unlinkSync(file);
+            } catch {}
+          }
+          fileExists = true;
+        }
+      }
+      let fence = 0;
+      if (fileExists) {
+        fence = Number(data.fenceSeq) + 1; // claim under the lock we hold
+        data.fenceSeq = fence;
+        data.version = STATE_VERSION;
+        writeStateFileLocked(file, data);
+      }
+      // Record the fence in the lock meta (best effort; the stale check
+      // only needs pid/at, which are already in the file).
+      try {
+        fs.writeFileSync(lp, JSON.stringify({ pid: process.pid, at: Date.now(), token, fence }), { mode: 0o600 });
+      } catch {}
+      return { lp, token, fence };
     } catch (err) {
       if (err.code !== "EEXIST") {
         // Transient failure (antivirus scan, busy file): back off and retry
@@ -157,10 +211,23 @@ function acquireStateLock(file) {
         mtime = fs.statSync(lp).mtimeMs;
         meta = JSON.parse(fs.readFileSync(lp, "utf-8"));
       } catch {}
-      const stale =
-        meta && Number.isFinite(Number(meta.at))
-          ? Date.now() - Number(meta.at) > envMs("WEB_ACCESS_LOCK_STALE_MS", 15000)
-          : mtime >= 0 && Date.now() - mtime > LOCK_EMPTY_GRACE_MS; // fresh unreadable lock: holder still writing
+      const now = Date.now();
+      let stale;
+      if (meta && Number.isFinite(Number(meta.at))) {
+        const age = now - Number(meta.at);
+        const staleMs = envMs("WEB_ACCESS_LOCK_STALE_MS", 15000);
+        const absMs = envMs("WEB_ACCESS_LOCK_ABS_STALE_MS", 10 * 60 * 1000);
+        // Confirmed-gone owner → break after the ordinary window. Everyone
+        // else (live, pid-reused, unverifiable) → only the absolute safety
+        // valve; a break over a live holder is safe because the fence
+        // sequence refuses the old holder's late writes.
+        const ownerGone = meta.pid !== undefined && meta.pid !== null && !pidAlive(meta.pid);
+        stale = (ownerGone && age > staleMs) || age > absMs;
+      } else {
+        // Unreadable meta: unknown owner → conservative, break only after the
+        // corrupt window (a real holder writes the lock file in microseconds).
+        stale = mtime >= 0 && now - mtime > envMs("WEB_ACCESS_LOCK_CORRUPT_MS", 30 * 1000);
+      }
       if (stale) {
         // Atomic break: only one waiter can rename the stale lock; everyone
         // else sees ENOENT and simply waits for the fresh one.
@@ -175,8 +242,8 @@ function acquireStateLock(file) {
         }
         continue;
       }
-      if (Date.now() >= deadline) {
-        throw new StateLockError(`state lock ${lp} still held after ${waitMs}ms (holder pid ${meta?.pid ?? "?"})`);
+      if (now >= deadline) {
+        throw new StateLockError(`state lock ${lp} still held after ${waitMs}ms (owner pid ${meta?.pid ?? "?"}${pidAlive(meta?.pid) ? " is alive" : ""})`);
       }
       syncSleep(20);
     }
@@ -261,6 +328,7 @@ function normalizeState(raw) {
   if (!d.spend || typeof d.spend !== "object") d.spend = {};
   if (!d.reservations || typeof d.reservations !== "object") d.reservations = {};
   if (!Array.isArray(d.settled)) d.settled = [];
+  if (!Number.isInteger(d.fenceSeq) || d.fenceSeq < 0) d.fenceSeq = 0;
   return d;
 }
 
@@ -296,6 +364,19 @@ function updateStateFile(mutate) {
     }
     mutate(data);
     data.version = STATE_VERSION;
+    // Commit guard: my claimed fence must still be the newest one on disk.
+    // If a newer claim landed while I was inside my critical section (my
+    // lock was broken over), the on-disk fence advanced past mine — refuse.
+    let diskFence = -1;
+    try {
+      diskFence = Number(normalizeState(JSON.parse(fs.readFileSync(file, "utf-8"))).fenceSeq);
+    } catch {}
+    if (diskFence > lock.fence) {
+      throw new StateLockError(
+        `fence violation on ${file}: my fence ${lock.fence} was claimed past (disk is at ${diskFence}) — ownership was taken over, commit refused`
+      );
+    }
+    data.fenceSeq = lock.fence;
     writeStateFileLocked(file, data);
     return true;
   } finally {
@@ -317,15 +398,10 @@ function mutateCooldowns(data, fp, value) {
 }
 
 function refreshMemory() {
-  const file = stateFile();
-  if (!file) return;
-  try {
-    _loadedFrom = file;
-    _loadedMtime = fs.statSync(file).mtimeMs;
-  } catch {
-    _loadedFrom = file;
-    _loadedMtime = -1;
-  }
+  // Reload the FULL on-disk cooldown map (not just the mtime stamp): after a
+  // write we must see our own entry AND every entry another process wrote
+  // — the disk is the shared source of truth, the memory map is a cache.
+  sync();
 }
 
 function persistCooldownSet(fp, entry) {
